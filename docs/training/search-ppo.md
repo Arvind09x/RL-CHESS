@@ -71,3 +71,21 @@ In the verified run, Black played `31...Qc2#`. The 62 real moves contained 7,936
 - Exercise existing training, replay, checkpoint, match and UCI entry points. Compare the original search's move and visit vector on fixed positions before and after integration. Load old and new model exports, run both search modes with each, and compare an interrupted PPO update with uninterrupted execution on a fixed fixture.
 - Use a short run of this same implementation to set β, ε, learning rate, batch size and training budget before the main run. Record replay cost, peak memory, conditional policy drift, fraction of ratios clipped and root visit distributions. Small changes to individual decisions can accumulate over a whole search.
 - Compare the trained checkpoint with its frozen starting checkpoint using the same stochastic search, 128 traversals, and predeclared paired openings with colors reversed. Report wins, draws, losses, score and uncertainty by opening pair. This match measures the gain over the starting engine under that search policy.
+
+## Reproduce the bounded milestone 3A CPU pilot
+
+From the main checkout, run the following command into a new ignored run directory. Reusing the directory checks the frozen manifests and resumes at durable move or optimizer-step boundaries.
+
+```sh
+.venv/bin/python -u scripts/train_search_ppo.py --pilot \
+  --checkpoint runs/train/r1-mix/update-002303.pt \
+  --checkpoint-sha256 32045b10679e0b98a5a1dbbc08d05024b695c2efc0df16d565a3df13ffc3fbf2 \
+  --directory runs/train/search-ppo-m3a --seed 2303 --beta 0.35 \
+  --batch-size 16 --leaf-batch-size 8 --learning-rate 1e-5 --workers 4 --threads 1
+```
+
+Each worker hashes and loads its game's frozen checkpoint before collecting from the standard position. Within a batch, the stable pool index follows game ID and then ply. Each game gets its own per-color GAE calculation. The first minibatch retains the single-position same-weight likelihood check. The pooled trainer shares the one-game optimizer-step and recovery code.
+
+The batch manifests bind game IDs, seeds, completed trace hashes and collection weights. In `pooled-update/`, the target table maps pool indices to trace files by game ID and zero-based ply. Each checkpoint stores the Adam state, exact pass permutation and cursor. Each step log gives the move indices actually applied. At the stopping point, `boundary.json` identifies the completed second batch and its collector checkpoint with the saved Adam moments. The second batch's update cursor is zero.
+
+`verification.json` includes timing, losses and ratio diagnostics. Losses are averaged over real moves, including the smaller tail in each pass. Ratio diagnostics count sampled internal decisions. A high ratio changes the clipped objective for a positive advantage, and a low ratio changes it for a negative advantage. Collection wall time includes worker startup, result transfer and shutdown. Replay measures forced trace replay, while backward includes activation recomputation. Other training wall time includes root outcome forwards, gradient checks, Adam and checkpoint publication. Phase wall times include downtime if a run is interrupted. RSS uses process lifetime high-water marks from `getrusage`, reported separately for the coordinator/trainer and the largest worker.

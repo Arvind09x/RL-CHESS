@@ -74,12 +74,18 @@ def main():
     parser.add_argument("--leaf-batch-size", type=int, default=8)
     parser.add_argument("--learning-rate", type=float, default=1e-5)
     parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--pilot", action="store_true", help="run the bounded four-game, two-batch CPU pilot")
+    parser.add_argument("--workers", type=int, default=4, help="parallel game workers in pilot mode")
     args = parser.parse_args()
     configure("cpu", threads=args.threads)
     args.directory.mkdir(parents=True, exist_ok=True)
     with (args.directory / "run.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run(args)
+        if args.pilot:
+            from chess_rl.training.search_ppo_pilot import run_pilot
+            run_pilot(args)
+        else:
+            run(args)
 
 
 if __name__ == "__main__":

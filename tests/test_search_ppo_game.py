@@ -159,3 +159,60 @@ def test_real_game_resume_update_and_inference(tmp_path, monkeypatch):
     torch.save(saved, broken)
     with pytest.raises(CheckpointError, match="cursor/progress"):
         load_inference(broken)
+
+
+def test_pooled_resume_and_next_batch_identity(tmp_path, monkeypatch):
+    import hashlib
+    from chess_rl.evaluation.matches import turn_seed
+    from chess_rl.training.search_ppo import batch_identity, train_batch
+    from chess_rl.training.search_ppo_pilot import update_report
+
+    # Short real games remain cheap while exercising both colors and a tail minibatch.
+    start = make_state("7k/8/8/8/8/8/R7/K7 w - - 98 80")
+    config = ModelConfig(d_policy=32, d_value=48)
+    with torch.random.fork_rng():
+        torch.manual_seed(133)
+        initial = SimpleNamespace(model=config.build().eval(), config=config, checkpoint_id="seed-133")
+    with monkeypatch.context() as patch:
+        patch.setattr("chess_rl.search.real_evaluator.load_inference", lambda *a, **k: initial)
+        evaluator = RealEvaluator("fixture")
+    seed, source = 177, "c" * 64
+
+    def collect(directory, index, evaluator, sha):
+        games = {}
+        for i in range(2):
+            key = f"b{index:02d}-g{i+1:02d}"
+            games[key] = collect_game(directory / key, evaluator, sha,
+                                      seed=turn_seed(seed, index, key), beta=.35, start=start)
+        return games
+
+    games = collect(tmp_path, 1, evaluator, source)
+    settings = TrainSettings(batch_size=3, shuffle_seed=seed)
+    reference, resumed = tmp_path / "reference", tmp_path / "resumed"
+    _, final = train_batch(reference, games, copy.deepcopy(initial), source, settings)
+    # Simulate a different worker completion order on resume.
+    _, partial = train_batch(resumed, games, copy.deepcopy(initial), source, settings, stop_after_updates=1)
+    assert partial.name == "update-000001.pt"
+    reversed_games = dict(reversed(list(games.items())))
+    _, final_resumed = train_batch(resumed, reversed_games, copy.deepcopy(initial), source, settings)
+    saved, other = [torch.load(p, weights_only=True) for p in (final, final_resumed)]
+    assert_tree_equal(saved["model_state"], other["model_state"])
+    for key in ("optimizer", "progress", "ppo_order"):
+        assert_tree_equal(saved["training"][key], other["training"][key])
+    for path in reference.glob("update-*.json"):
+        assert _read(path) == _read(resumed / path.name)
+    targets = _read(reference / "targets.json")
+    assert targets == _read(resumed / "targets.json")
+    assert [(t["game_id"], t["ply"], t["advantage"], t["outcome_class"]) for t in targets] == [
+        (key, ply, sample.advantage, sample.outcome_class)
+        for key, game in sorted(games.items()) for ply, sample in enumerate(game_samples(game))]
+    report = update_report(resumed, reversed_games)
+    assert report["pass_coverage_verified"] and report["steps"] == 4
+    assert report["moves_seen"] == 8 and report["first_max_ratio_error"] < 1e-6
+    identities = []
+    for path in (final, final_resumed):
+        with path.open("rb") as stream:
+            sha = hashlib.file_digest(stream, "sha256").hexdigest()
+        next_batch = collect(path.parent, 2, RealEvaluator(path), sha)
+        identities.append((sha, batch_identity(next_batch)))
+    assert identities[0] == identities[1]

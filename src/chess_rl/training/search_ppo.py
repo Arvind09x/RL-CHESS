@@ -1,7 +1,8 @@
-"""One completed game of frozen-policy self-play for search PPO."""
+"""Frozen-policy game collection and shuffled search-PPO updates."""
 from dataclasses import asdict, dataclass, replace
 from math import isfinite
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import torch
@@ -114,16 +115,16 @@ def game_samples(game: CompletedGame, *, gae_lambda=0.95):
     return tuple(reversed(samples))
 
 
-def shuffled_order(game, seed, pass_index, batch_size):
+def shuffled_order(identity, move_count, seed, pass_index, batch_size):
     rng = np.random.default_rng([seed, pass_index])
-    order = tuple(rng.permutation(len(game.traces)).tolist())
-    return PPOOrder(game.identity, pass_index, order, 0, batch_size)
+    order = tuple(rng.permutation(move_count).tolist())
+    return PPOOrder(identity, pass_index, order, 0, batch_size)
 
 
 @torch.inference_mode(False)
 @torch.enable_grad()
 def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, leaf_batch_size=1,
-                     check_behavior=False):
+                     check_behavior=False, timing=None):
     """Accumulate one move at a time at fixed weights, then take one optimizer step."""
     if not samples or not isfinite(value_weight) or value_weight <= 0:
         raise ValueError("a nonempty minibatch and a positive finite outcome weight are required")
@@ -134,13 +135,29 @@ def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, l
     actor_sum = outcome_sum = 0.
     count = len(samples)
     metrics = dict(decisions=0, max_abs_ratio_deviation=0.)
+    if timing is not None:
+        timing.update(replay_seconds=0., backward_seconds=0.)
+        metrics.update(sum_abs_ratio_deviation=0., ratios_outside=0, terms_changed=0,
+                       min_ratio=1e300, max_ratio=0.)
     try:
         for i, sample in enumerate(samples):
             trace = sample.trace
             # At the collection weights, use the same single-position forward as the
             # frozen evaluator and check every likelihood before the first update.
+            started = perf_counter()
             replay = replay_move(trace, model, leaf_batch_size=1 if check_behavior else leaf_batch_size)
-            ratio_error = (replay.ratios.detach() - 1).abs().max().item()
+            ratios = replay.ratios.detach()
+            deviation = (ratios - 1).abs()
+            ratio_error = deviation.max().item()
+            if timing is not None:
+                timing["replay_seconds"] += perf_counter() - started
+                low, high = ratios < 1 - clip_epsilon, ratios > 1 + clip_epsilon
+                metrics["ratios_outside"] += (low | high).sum().item()
+                metrics["terms_changed"] += ((low & (sample.advantage < 0)) |
+                                             (high & (sample.advantage > 0))).sum().item()
+                metrics["sum_abs_ratio_deviation"] += deviation.sum().item()
+                metrics["min_ratio"] = min(metrics["min_ratio"], ratios.min().item())
+                metrics["max_ratio"] = max(metrics["max_ratio"], ratios.max().item())
             if check_behavior and not ratio_error <= 1e-6:
                 raise ValueError("initial PPO replay disagrees with collection likelihoods")
             metrics["decisions"] += replay.ratios.numel()
@@ -161,7 +178,10 @@ def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, l
             loss = (actor + value_weight * outcome) / count
             if not torch.isfinite(loss):
                 raise ValueError("nonfinite PPO minibatch loss")
+            started = perf_counter()
             loss.backward()
+            if timing is not None:
+                timing["backward_seconds"] += perf_counter() - started
             actor_sum += actor.item()
             outcome_sum += outcome.item()
         grads = [p.grad for p in model.parameters()]
@@ -193,16 +213,47 @@ class TrainSettings:
 
 def train_game(directory, game, initial_checkpoint, source_sha256, settings, *, stop_after_updates=None):
     """Train two shuffled passes. Each checkpoint commits the weights and cursor together."""
-    if game.checkpoint_sha256 != source_sha256:
-        raise ValueError("PPO game was collected with a different checkpoint")
+    return _train(directory, [(None, game)], game.identity, initial_checkpoint, source_sha256,
+                  settings, stop_after_updates)
+
+
+def batch_identity(games):
+    return digest([[game_id, game.identity] for game_id, game in sorted(games.items())])
+
+
+def train_batch(directory, games, initial_checkpoint, source_sha256, settings, *, stop_after_updates=None):
+    """Use stable game ID order, then chronological ply, as the immutable pool index."""
+    if not games or not all(isinstance(key, str) and key for key in games):
+        raise ValueError("a batch requires named games")
+    return _train(directory, sorted(games.items()), batch_identity(games), initial_checkpoint,
+                  source_sha256, settings, stop_after_updates)
+
+
+def _train(directory, games, identity, initial_checkpoint, source_sha256, settings, stop_after_updates):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    samples = game_samples(game, gae_lambda=settings.gae_lambda)
-    targets = [dict(ply=i, white=s.white, root_value=s.trace.root_value, advantage=s.advantage,
-                    outcome_class=s.outcome_class) for i, s in enumerate(samples)]
-    run = dict(schema="search-ppo-update-v1", source_sha256=source_sha256, settings=asdict(settings),
-               trace_batch_sha256=game.identity, targets_sha256=digest(targets), traversal_budget=TRAVERSALS,
-               passes=2, gamma=1., optimizer="Adam", winner=game.winner, ending=game.ending)
+    pooled = games[0][0] is not None
+    samples, targets = [], []
+    for game_id, game in games:
+        if game.checkpoint_sha256 != source_sha256:
+            raise ValueError("PPO game was collected with a different checkpoint")
+        sequence = game_samples(game, gae_lambda=settings.gae_lambda)
+        samples.extend(sequence)
+        for ply, sample in enumerate(sequence):
+            target = dict(ply=ply, white=sample.white, root_value=sample.trace.root_value,
+                          advantage=sample.advantage, outcome_class=sample.outcome_class)
+            if pooled:
+                target["game_id"] = game_id
+            targets.append(target)
+    run = dict(source_sha256=source_sha256, settings=asdict(settings), trace_batch_sha256=identity,
+               targets_sha256=digest(targets), traversal_budget=TRAVERSALS, passes=2, gamma=1., optimizer="Adam")
+    if pooled:
+        run.update(schema="search-ppo-pooled-update-v1",
+                   games=[dict(game_id=k, identity=g.identity, plies=len(g.traces), winner=g.winner,
+                               ending=g.ending) for k, g in games])
+    else:
+        game = games[0][1]
+        run.update(schema="search-ppo-update-v1", winner=game.winner, ending=game.ending)
     for name, value in (("training.json", run), ("targets.json", targets)):
         path = directory / name
         if path.exists():
@@ -216,7 +267,7 @@ def train_game(directory, game, initial_checkpoint, source_sha256, settings, *, 
     optimizer = torch.optim.Adam(model.parameters(), lr=settings.learning_rate, foreach=False, fused=False)
     latest = None
     for pass_index in range(2):
-        order = shuffled_order(game, settings.shuffle_seed, pass_index, settings.batch_size)
+        order = shuffled_order(identity, len(samples), settings.shuffle_seed, pass_index, settings.batch_size)
         while order.cursor < len(samples):
             indices = order.order[order.cursor:order.cursor + order.batch_size]
             following = replace(order, cursor=order.cursor + len(indices))
@@ -228,17 +279,20 @@ def train_game(directory, game, initial_checkpoint, source_sha256, settings, *, 
                     raise ValueError("PPO checkpoint belongs to another run")
                 restored = restore_training(path, expected_config=initial_checkpoint.config,
                                             expected_provenance=metadata, expected_weights=weights,
-                                            expected_ppo_batch=game.identity)
+                                            expected_ppo_batch=identity)
                 if restored.ppo_order != following:
                     raise ValueError("saved PPO permutation or minibatch cursor disagrees with run")
                 model, optimizer, following = restored.model, restored.optimizer, restored.ppo_order
                 metrics = metadata["last_update"]
             else:
+                timing = {} if pooled else None
                 metrics = update_minibatch(model, optimizer, [samples[i] for i in indices],
                     clip_epsilon=settings.clip_epsilon, value_weight=settings.value_weight,
-                    leaf_batch_size=settings.leaf_batch_size, check_behavior=step == 1)
+                    leaf_batch_size=settings.leaf_batch_size, check_behavior=step == 1, timing=timing)
+                if pooled:
+                    _write(directory / f'timing-{step:06d}.json', timing, replace=True)
                 save_checkpoint(path, model=model, optimizer=optimizer, weights=weights,
-                    checkpoint_id=f"search-ppo-{game.identity[:12]}-update-{step:06d}",
+                    checkpoint_id=f"search-ppo-{identity[:12]}-update-{step:06d}",
                     progress=following.progress, ppo_order=following, provenance=run | {"last_update": metrics})
             log = directory / f"update-{step:06d}.json"
             report = dict(step=step, pass_index=pass_index, move_indices=list(indices), **metrics)

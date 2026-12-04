@@ -1,0 +1,16 @@
+{
+  "name": "chuddler",
+  "checkpoint_path": "../runs/train/r2-mix-617f26a9327a21e6/update-002610.pt",
+  "checkpoint_sha256": "5e0a026bd688ce137ed11110c9729dac91e17477cc8504f3a208e893339db915",
+  "simulations": 128,
+  "device": "cpu",
+  "threads": 1,
+  "clock": {
+    "overhead_ms": 1000,
+    "short_time_ms": 60000,
+    "moves_to_go": 30,
+    "increment_fraction": 0.8,
+    "initial_simulation_ms": 100.0,
+    "safety_factor": 1.5
+  }
+}

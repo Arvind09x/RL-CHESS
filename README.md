@@ -44,10 +44,16 @@ The runner trains with AdamW (decoupled weight decay 0.01 on matrix weights only
 - `supervised.py`, `stockfish_worker.py`: validated labels and teacher execution.
 - `scripts/`: data preparation, annotation, GPU checks, pilot training, and evaluation tools.
 - [Current milestones](coding-plan.md), [GPU implementation details](docs/cuda-support.md), and [evidence recovery](docs/evidence-archive.md).
+- [Agreed plan for opt-in PPO training of stochastic MCTS](docs/training/search-ppo.md).
 
 The immediate next work is to verify CUDA on the college machine, measure supervised/search throughput, train and select P using validation, then evaluate mixed-training R against P with a frozen budget. Main training and the final held-out report follow those decisions.
 
 ## Evidence and artifacts
+
+For the local checkpoint-backed UCI engine and chuddler's initial one-game,
+unrated lichess setup, see [the bot guide](docs/lichess-bot.md). The engine
+configuration pins checkpoint path/SHA-256 and defaults to 128 simulations
+with a clock guard; it does not automatically switch the selected model.
 
 Historical run evidence is preserved in Git history and a hash-verified archive in repository-external storage on the laptop. This is not a verified off-laptop backup. The active source tree retains small provenance fixtures needed by tests. Bulk datasets, weights, raw logs, and future runs are ignored. Historical documents remain under `docs/history/`; their original milestone decisions are not rewritten as new results.
 

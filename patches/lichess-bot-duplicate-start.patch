@@ -1,0 +1,57 @@
+diff --git a/lib/lichess_bot.py b/lib/lichess_bot.py
+index 63ab211..0181415 100644
+--- a/lib/lichess_bot.py
++++ b/lib/lichess_bot.py
+@@ -355,6 +355,9 @@ def lichess_bot_main(li: lichess.Lichess,
+     active_games = {game["gameId"]: game["opponent"]["username"]
+                     for game in all_games
+                     if game["gameId"] not in startup_correspondence_games}
++    # active_games already contains resumed games before their first worker
++    # starts. Track scheduled work separately to deduplicate replayed events.
++    scheduled_game_ids: set[str] = set()
+     low_time_games: list[GameType] = []
+ 
+     last_check_online_time = Timer(hours(1))
+@@ -386,6 +389,7 @@ def lichess_bot_main(li: lichess.Lichess,
+                 break
+ 
+             if event["type"] == "local_game_done":
++                scheduled_game_ids.discard(event["game"]["id"])
+                 active_games.pop(event["game"]["id"], None)
+                 matchmaker.game_done()
+                 log_proc_count("Freed", active_games)
+@@ -412,7 +416,8 @@ def lichess_bot_main(li: lichess.Lichess,
+                            startup_correspondence_games,
+                            correspondence_queue,
+                            active_games,
+-                           low_time_games)
++                           low_time_games,
++                           scheduled_game_ids=scheduled_game_ids)
+ 
+             start_low_time_games(low_time_games, active_games, max_games, pool, play_game_args)
+             check_in_on_correspondence_games(pool,
+@@ -591,7 +596,8 @@ def start_game(event: EventType,
+                startup_correspondence_games: list[str],
+                correspondence_queue: CORRESPONDENCE_QUEUE_TYPE,
+                active_games: dict[str, str],
+-               low_time_games: list[GameType]) -> None:
++               low_time_games: list[GameType],
++               scheduled_game_ids: set[str] | None = None) -> None:
+     """
+     Start a game.
+ 
+@@ -603,8 +609,14 @@ def start_game(event: EventType,
+     :param correspondence_queue: The queue that correspondence games are added to, to be started.
+     :param active_games: A set of all the games that aren't correspondence games.
+     :param low_time_games: A list of games, in which we don't have much time remaining.
++    :param scheduled_game_ids: Worker reservations, separate from startup's ongoing-game map.
+     """
+     game_id = event["game"]["id"]
++    if scheduled_game_ids is not None:
++        if game_id in scheduled_game_ids:
++            logger.info("Ignoring duplicate gameStart for %s; its game is already scheduled.", game_id)
++            return
++        scheduled_game_ids.add(game_id)
+     if game_id in startup_correspondence_games:
+         if enough_time_to_queue(event, config):
+             logger.info(f"--- Enqueue {config.url + game_id}")

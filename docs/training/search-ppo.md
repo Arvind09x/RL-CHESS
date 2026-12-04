@@ -1,6 +1,6 @@
 # Training stochastic MCTS with PPO
 
-**Design agreed. Implementation pending.** Train one candidate from R1-mix, checkpoint `r1-mix-update-002303`. Its path is `runs/train/r1-mix/update-002303.pt` and its SHA-256 is `32045b10679e0b98a5a1dbbc08d05024b695c2efc0df16d565a3df13ffc3fbf2`. The question for this run is whether PPO improves playing strength with 128 traversals per move. The frozen starting checkpoint is the comparison and requires no second training run.
+**Milestone 1 passed CPU review. Milestone 2 completed a one-game CPU update and inference reload.** Train one candidate from R1-mix, checkpoint `r1-mix-update-002303`. Its path is `runs/train/r1-mix/update-002303.pt` and its SHA-256 is `32045b10679e0b98a5a1dbbc08d05024b695c2efc0df16d565a3df13ffc3fbf2`. The question for this run is whether PPO improves playing strength with 128 traversals per move. The frozen starting checkpoint is the comparison and requires no second training run.
 
 ## How to select each path
 
@@ -45,8 +45,24 @@ Use one direct critic loss. At each real move in a completed game, recompute the
 ## Build order
 
 1. Record and replay one move through the search API using the actual R1-mix weights. Check the node counts, PPO ratios and gradients into both heads.
-2. Connect one completed game to the trainer. Compute advantages for both colors, update the shared network, save a new checkpoint, and load it through the normal inference entry point.
+2. Connect one completed game to the trainer. Before model evaluation or an optimizer step, replay must require exactly 128 recorded traversals and 128 total root visits per move, including when a truncated trace has internally consistent counts. Keep the per-move PPO divisor fixed at 128. Compute advantages separately for White and Black, apply the PPO and root WDL outcome losses, save the updated checkpoint, and load it through the normal inference entry point.
 3. Measure collection and replay separately on a small batch of the same trainer. Set the main run budget from those timings, train on fresh batches and evaluate against frozen R1-mix under the same search settings.
+
+## Reproduce the one-game CPU check
+
+Run from the Mac checkout. A new run directory starts one game from the standard initial position. Reusing the directory resumes at the last saved move or optimizer step and verifies the frozen trace batch and settings.
+
+```sh
+.venv/bin/python scripts/train_search_ppo.py \
+  --checkpoint runs/train/r1-mix/update-002303.pt \
+  --checkpoint-sha256 32045b10679e0b98a5a1dbbc08d05024b695c2efc0df16d565a3df13ffc3fbf2 \
+  --directory runs/train/search-ppo-m2 --seed 2303 --beta 0.35 \
+  --batch-size 16 --leaf-batch-size 8 --learning-rate 1e-5
+```
+
+The first minibatch replays each network input individually and checks every ratio against 1 with absolute tolerance `1e-6` before updating. Later minibatches evaluate up to eight recorded positions together. Every replay processes choices and backups in trace order. The run saves the per-color advantages in `targets.json`, both losses and move indices beside each checkpoint, and the inference reload check in `verification.json`.
+
+In the verified run, Black played `31...Qc2#`. The 62 real moves contained 7,936 traversals and 18,596 sampled decisions. The first update's 4,939 ratios differed from 1 by at most `8.88e-16`. Each pass used minibatches of 16, 16, 16 and 14 moves. The final `update-000008.pt` had SHA-256 `537f88d15e3437e61638977c28571a137ac2556b4d9c6ae6325db88ec18d0968`. Every reloaded model tensor matched the trained model exactly.
 
 ## Acceptance before the strength run
 

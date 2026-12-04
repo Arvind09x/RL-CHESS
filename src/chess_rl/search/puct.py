@@ -274,20 +274,22 @@ def backup(resolved: TraversalResult) -> int:
     return 1
 
 
-def traverse(root: Node, config: SearchConfig = SearchConfig(), evaluator: Evaluator = evaluate) -> TraversalResult:
+def traverse(root: Node, config: SearchConfig = SearchConfig(), evaluator: Evaluator = evaluate,
+             *, selector: Callable[[Node, SearchConfig], Edge] = select_edge) -> TraversalResult:
     """Follow legal edges to first unexpanded/terminal leaf, then resolve it.
 
     Call expand(root) explicitly first; that preparation consumes no traversal
     or visit. Repeated traversals may descend farther into the same branch
     because resolved leaves remain expanded. Neither success nor failure
     changes N/W. Each move is applied to a full-history copy via the adapter.
+    A custom selector must return an edge owned by the supplied node.
     """
     if not root.expanded:
         raise ValueError("Expand the root before traversal")
     node = root
     path = []
     while isinstance(node.result, Evaluation):
-        edge = select_edge(node, config)
+        edge = selector(node, config)
         if edge.child is None:
             edge.child = _child_node(node, edge.move_id)
         child = edge.child

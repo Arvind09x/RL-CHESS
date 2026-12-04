@@ -15,6 +15,21 @@ from chess_rl.tensor_ops import finite_matrix, legal_policy_probs, validate_lega
 from chess_rl.training.checkpoints import ModelConfig, load_inference
 
 
+def nonterminal_probabilities(model, states):
+    """Eval-mode priors, WDL and legal support. Caller owns grad mode and adjudication."""
+    parameter = next(model.parameters())
+    masks = torch.from_numpy(np.stack([legal_mask(state) for state in states])).to(parameter.device)
+    validate_legal_support(masks)
+    features = torch.from_numpy(np.stack([encode_position(state).features for state in states])).to(parameter)
+    model.eval()
+    policy_logits, wdl_logits = model(features)
+    finite_matrix(policy_logits, "policy logits", MOVE_COUNT)
+    finite_matrix(wdl_logits, "WDL logits", len(WDL_ORDER))
+    if policy_logits.shape[0] != len(states) or wdl_logits.shape[0] != len(states):
+        raise ValueError("model output batch must match nonterminal inputs")
+    return legal_policy_probs(policy_logits, masks), torch.softmax(wdl_logits, dim=1), masks
+
+
 class RealEvaluator:
     """Callable search evaluator with ``evaluate(states)`` in original order.
 
@@ -44,23 +59,11 @@ class RealEvaluator:
         if not pending:
             return results
 
-        device = next(self.checkpoint.model.parameters()).device
-        masks = torch.from_numpy(np.stack([legal_mask(state) for _, state in pending])).to(device=device)
-        validate_legal_support(masks)
-        features = torch.from_numpy(np.stack([
-            encode_position(state).features for _, state in pending
-        ])).to(device=device, dtype=getattr(torch, self.checkpoint.config.dtype))
-
         with torch.inference_mode():
             model = self.checkpoint.model
-            model.eval()
-            policy_logits, wdl_logits = model(features)
-            finite_matrix(policy_logits, "policy logits", MOVE_COUNT)
-            finite_matrix(wdl_logits, "WDL logits", len(WDL_ORDER))
-            if policy_logits.shape[0] != len(pending) or wdl_logits.shape[0] != len(pending):
-                raise ValueError("model output batch must match nonterminal inputs")
-            priors = legal_policy_probs(policy_logits, masks).to(device="cpu", dtype=torch.float32).numpy()
-            wdl = torch.softmax(wdl_logits, dim=1).to(device="cpu", dtype=torch.float32).numpy()
+            priors, wdl, _ = nonterminal_probabilities(model, [state for _, state in pending])
+            priors = priors.to(device="cpu", dtype=torch.float32).numpy()
+            wdl = wdl.to(device="cpu", dtype=torch.float32).numpy()
             for row, (index, _) in enumerate(pending):
                 results[index] = Evaluation(priors[row], wdl[row],
                                             float(wdl[row, 0] - wdl[row, 2]))

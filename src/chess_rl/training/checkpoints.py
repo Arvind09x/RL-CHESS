@@ -4,6 +4,7 @@ CPU float32/float64 with standard Adam or grouped AdamW are supported. Legacy v1
 single-source ordering. Mixed v2 replaces that cursor with both source cursors,
 identities, membership, dedicated sampling RNG and frozen R03 settings.
 Single cuda:0 float32 has separately versioned supervised and mixed formats.
+CPU search PPO stores a frozen trace batch identity and a per-pass permutation.
 No scheduler, accumulation, worker prefetch or AMP state is implied.
 Inference never installs saved training RNG or mixed sampling state.
 """
@@ -36,6 +37,7 @@ CHECKPOINT_VERSION = "m06-checkpoint-v1"
 MIXED_CHECKPOINT_VERSION = "m06-checkpoint-v2-mixed"
 CUDA_CHECKPOINT_VERSION = "m06-checkpoint-cuda-v2"
 CUDA_MIXED_CHECKPOINT_VERSION = "m06-checkpoint-cuda-v3-mixed"
+PPO_CHECKPOINT_VERSION = "m06-checkpoint-search-ppo-v1"
 MODEL_VERSION = "m06-gab-relative-qkv-v1"
 ORDER_VERSION = "d07-explicit-order-v1"
 
@@ -163,6 +165,33 @@ class Progress:
                  "progress must contain nonnegative integer counts")
 
 
+@dataclass(frozen=True)
+class PPOOrder:
+    """Durable minibatch boundary for two passes over one immutable game."""
+    trace_batch_sha256: str
+    pass_index: int
+    order: tuple[int, ...]
+    cursor: int
+    batch_size: int
+
+    def __post_init__(self):
+        n = len(self.order)
+        _require(type(self.trace_batch_sha256) is str and len(self.trace_batch_sha256) == 64
+                 and all(c in "0123456789abcdef" for c in self.trace_batch_sha256), "invalid PPO trace batch hash")
+        _require(type(self.pass_index) is int and self.pass_index in (0, 1), "invalid PPO pass")
+        _require(type(self.order) is tuple and n and all(type(i) is int for i in self.order)
+                 and sorted(self.order) == list(range(n)), "invalid PPO permutation")
+        _require(type(self.batch_size) is int and self.batch_size > 0 and type(self.cursor) is int
+                 and 0 <= self.cursor <= n and (self.cursor == n or self.cursor % self.batch_size == 0),
+                 "invalid PPO minibatch cursor")
+
+    @property
+    def progress(self):
+        n = len(self.order)
+        step = self.pass_index * math.ceil(n / self.batch_size) + math.ceil(self.cursor / self.batch_size)
+        return Progress(step, self.pass_index, n * self.pass_index + self.cursor)
+
+
 # Permutations already verified, keyed by tuple identity; the stored tuple keeps the id live.
 _validated_orders: dict = {}
 
@@ -243,6 +272,7 @@ class TrainingCheckpoint:
     progress: Progress
     data_order: DataOrder | None
     mixed_state: MixedState | None = None
+    ppo_order: PPOOrder | None = None
 
 
 def runtime_config():
@@ -462,7 +492,8 @@ def _read_payload(path):
 def _validate_payload(payload, expected_config=None):
     _fields(payload, ("version", "checkpoint_id", "contracts", "model_config", "model_state",
                      "model_training", "provenance", "training"), "checkpoint")
-    _require(payload["version"] in (CHECKPOINT_VERSION, MIXED_CHECKPOINT_VERSION, CUDA_CHECKPOINT_VERSION, CUDA_MIXED_CHECKPOINT_VERSION), "incompatible checkpoint version")
+    _require(payload["version"] in (CHECKPOINT_VERSION, MIXED_CHECKPOINT_VERSION, CUDA_CHECKPOINT_VERSION,
+                                   CUDA_MIXED_CHECKPOINT_VERSION, PPO_CHECKPOINT_VERSION), "incompatible checkpoint version")
     cuda = payload["version"] in (CUDA_CHECKPOINT_VERSION, CUDA_MIXED_CHECKPOINT_VERSION)
     _require(type(payload["checkpoint_id"]) is str and bool(payload["checkpoint_id"]), "checkpoint ID required")
     _same(payload["contracts"], asdict(AdapterConfig()), "encoding/vocabulary/WDL order/ending policy")
@@ -482,7 +513,9 @@ def _validate_payload(payload, expected_config=None):
     model.load_state_dict(payload["model_state"], strict=True)  # assign=False retains GAB identity
     training = payload["training"]
     mixed = payload["version"] in (MIXED_CHECKPOINT_VERSION, CUDA_MIXED_CHECKPOINT_VERSION)
-    fields = {"optimizer", "weights", "progress", "mixed_state" if mixed else "data_order", "rng", "runtime"}
+    ppo = payload["version"] == PPO_CHECKPOINT_VERSION
+    order_field = "ppo_order" if ppo else ("mixed_state" if mixed else "data_order")
+    fields = {"optimizer", "weights", "progress", order_field, "rng", "runtime"}
     _fields(training, fields | {"cuda_runtime"} if cuda else fields, "training state")
     if cuda:
         _validate_cuda_runtime(training["cuda_runtime"])
@@ -493,7 +526,12 @@ def _validate_payload(payload, expected_config=None):
     progress = Progress(**training["progress"])
     _fields(training["weights"], LossWeights.__dataclass_fields__, "loss weights")
     weights = LossWeights(**training["weights"])
-    if mixed:
+    if ppo:
+        _fields(training["ppo_order"], PPOOrder.__dataclass_fields__, "PPO order")
+        order = PPOOrder(**training["ppo_order"])
+        _require(order.progress == progress, "PPO minibatch cursor/progress mismatch")
+        _same(order.trace_batch_sha256, payload["provenance"].get("trace_batch_sha256"), "PPO trace batch")
+    elif mixed:
         from .mixed import validate_optimizer_settings
         from .round_sampling import RoundSamplingState, sampling_state_from_dict
         order = sampling_state_from_dict(training["mixed_state"])
@@ -530,12 +568,12 @@ def _validate_payload(payload, expected_config=None):
 
 
 def save_checkpoint(path, *, model, optimizer, checkpoint_id, provenance, weights, progress,
-                    data_order=None, mixed_state=None):
+                    data_order=None, mixed_state=None, ppo_order=None):
     """Publish an immutable file atomically; refuse an existing destination.
 
     Caller supplies a completed-update boundary and exact data cursor, with no
     pending accumulated gradient, scheduler or prefetched data. Supply exactly
-    one legacy DataOrder or mixed MixedState. Saved gradients are unnecessary:
+    one legacy DataOrder, mixed sampler state or CPU PPOOrder. Saved gradients are unnecessary:
     both training steps clear them before the next backward.
     """
     temporary = None
@@ -544,9 +582,13 @@ def save_checkpoint(path, *, model, optimizer, checkpoint_id, provenance, weight
         from .round_sampling import RoundSamplingState
         _require(type(weights) is LossWeights and type(progress) is Progress,
                  "save requires LossWeights and Progress")
-        _require((type(data_order) is DataOrder and mixed_state is None)
-                 or (data_order is None and type(mixed_state) in (MixedState, RoundSamplingState)),
-                 "save requires exactly one DataOrder or MixedState")
+        if ppo_order is not None:
+            _require(type(ppo_order) is PPOOrder and data_order is None and mixed_state is None,
+                     "PPO checkpoints require a single PPOOrder")
+        else:
+            _require((type(data_order) is DataOrder and mixed_state is None)
+                     or (data_order is None and type(mixed_state) in (MixedState, RoundSamplingState)),
+                     "save requires exactly one DataOrder or MixedState")
         config = _model_config(model)
         history = getattr(model, "_resume_runtime_history", None)
         if history:
@@ -559,15 +601,21 @@ def save_checkpoint(path, *, model, optimizer, checkpoint_id, provenance, weight
                 for name, tensor in values.items():
                     _require(tensor.device == (torch.device("cpu") if name == "step" else parameter.device),
                              f"invalid live Adam {name} placement")
-        version = ((CUDA_CHECKPOINT_VERSION if mixed_state is None else CUDA_MIXED_CHECKPOINT_VERSION)
-                   if cuda else (CHECKPOINT_VERSION if mixed_state is None else MIXED_CHECKPOINT_VERSION))
+        if ppo_order is not None:
+            _require(not cuda, "search PPO v1 checkpoints require CPU")
+            version, order_key, order = PPO_CHECKPOINT_VERSION, "ppo_order", ppo_order
+        elif mixed_state is not None:
+            version = CUDA_MIXED_CHECKPOINT_VERSION if cuda else MIXED_CHECKPOINT_VERSION
+            order_key, order = "mixed_state", mixed_state
+        else:
+            version = CUDA_CHECKPOINT_VERSION if cuda else CHECKPOINT_VERSION
+            order_key, order = "data_order", data_order
         payload = dict(version=version, checkpoint_id=checkpoint_id,
             contracts=asdict(AdapterConfig()), model_config=asdict(config), model_state=model.state_dict(),
             model_training=model.training, provenance=provenance,
             training=dict(optimizer=_optimizer_payload(model, optimizer), weights=asdict(weights),
                           progress=asdict(progress), rng=_rng_state(), runtime=runtime_config()))
-        payload["training"]["data_order" if mixed_state is None else "mixed_state"] = asdict(
-            data_order if mixed_state is None else mixed_state)
+        payload["training"][order_key] = asdict(order)
         if cuda:
             payload["training"]["rng"]["cuda"] = dict(device="cuda:0", state=torch.cuda.get_rng_state(0))
             payload["training"]["cuda_runtime"] = cuda_runtime_config()
@@ -611,7 +659,7 @@ def load_inference(path, *, expected_config=None, device="cpu"):
 
 def restore_training(path, *, expected_config, expected_provenance, dataset=None, source_id=None,
                      expected_weights=None, expected_optimizer=None, mixed_sources=None,
-                     expected_mixed_settings=None, runtime_policy="exact"):
+                     expected_mixed_settings=None, runtime_policy="exact", expected_ppo_batch=None):
     """Validate expectations first, then return model/Adam and install saved RNG.
 
     All objects are reconstructed; no caller model/optimizer is partly mutated.
@@ -625,6 +673,8 @@ def restore_training(path, *, expected_config, expected_provenance, dataset=None
         payload = _read_payload(path)
         _same(payload.get("provenance"), expected_provenance, "training provenance")
         model, optimizer, config, weights, progress, order, numpy_state = _validate_payload(payload, expected_config)
+        ppo = payload["version"] == PPO_CHECKPOINT_VERSION
+        _require(ppo == (expected_ppo_batch is not None), "PPO resume requires its frozen trace batch")
         if expected_weights is not None:
             _require(type(expected_weights) is LossWeights, "expected_weights must be LossWeights")
             _same(asdict(weights), asdict(expected_weights), "loss weights")
@@ -651,7 +701,11 @@ def restore_training(path, *, expected_config, expected_provenance, dataset=None
         from .mixed_state import MixedState, MixedSettings
         from .round_sampling import RoundSamplingState
         _require(type(order) is not RoundSamplingState, "per-round sampling requires restore_round")
-        if type(order) is MixedState:
+        if ppo:
+            _require(all(item is None for item in (dataset, source_id, mixed_sources, expected_mixed_settings)),
+                     "PPO resume requires only the frozen trace batch")
+            _same(order.trace_batch_sha256, expected_ppo_batch, "PPO trace batch")
+        elif type(order) is MixedState:
             _require(dataset is None and source_id is None and type(expected_mixed_settings) is MixedSettings,
                      "mixed resume requires explicit mixed settings and both sources; D07-only cursor is insufficient")
             _same(asdict(order.settings), asdict(expected_mixed_settings), "mixed settings")
@@ -687,6 +741,6 @@ def restore_training(path, *, expected_config, expected_provenance, dataset=None
         torch.set_rng_state(payload["training"]["rng"]["torch"])
         return TrainingCheckpoint(model, optimizer, config, payload["checkpoint_id"], provenance,
                                   weights, progress, order if type(order) is DataOrder else None,
-                                  order if type(order) is MixedState else None)
+                                  order if type(order) is MixedState else None, order if ppo else None)
     except Exception as error:
         raise CheckpointError(f"cannot restore training checkpoint {path}: {error}") from error

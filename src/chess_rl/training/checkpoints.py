@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import platform
 import random
+import sys
 import tempfile
 import warnings
 from typing import TYPE_CHECKING
@@ -705,6 +706,14 @@ def restore_training(path, *, expected_config, expected_provenance, dataset=None
             _require(all(item is None for item in (dataset, source_id, mixed_sources, expected_mixed_settings)),
                      "PPO resume requires only the frozen trace batch")
             _same(order.trace_batch_sha256, expected_ppo_batch, "PPO trace batch")
+            # torch.save memoizes string objects. Adam reconstructs its defaults
+            # with literal keys, but load_state_dict keeps deserialized keys in
+            # the groups and moments. Restore their original sharing so the next
+            # collector sees the same checkpoint bytes after a resumed update.
+            optimizer.param_groups = [{sys.intern(k): v for k, v in group.items()}
+                                      for group in optimizer.param_groups]
+            for param, moments in optimizer.state.items():
+                optimizer.state[param] = {sys.intern(k): v for k, v in moments.items()}
         elif type(order) is MixedState:
             _require(dataset is None and source_id is None and type(expected_mixed_settings) is MixedSettings,
                      "mixed resume requires explicit mixed settings and both sources; D07-only cursor is insufficient")

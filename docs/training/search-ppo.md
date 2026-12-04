@@ -1,6 +1,6 @@
 # Training stochastic MCTS with PPO
 
-**Milestone 1 passed CPU review. Milestone 2 completed a one-game CPU update and inference reload.** Train one candidate from R1-mix, checkpoint `r1-mix-update-002303`. Its path is `runs/train/r1-mix/update-002303.pt` and its SHA-256 is `32045b10679e0b98a5a1dbbc08d05024b695c2efc0df16d565a3df13ffc3fbf2`. The question for this run is whether PPO improves playing strength with 128 traversals per move. The frozen starting checkpoint is the comparison and requires no second training run.
+**Milestone 1 passed CPU review. Milestone 2 completed a one-game CPU update and inference reload. Milestone 3A stopped with its second four-game batch ready for review.** Train one candidate from R1-mix, checkpoint `r1-mix-update-002303`. Its path is `runs/train/r1-mix/update-002303.pt` and its SHA-256 is `32045b10679e0b98a5a1dbbc08d05024b695c2efc0df16d565a3df13ffc3fbf2`. The question for this run is whether PPO improves playing strength with 128 traversals per move. The frozen starting checkpoint is the comparison and requires no second training run.
 
 ## How to select each path
 
@@ -89,3 +89,45 @@ Each worker hashes and loads its game's frozen checkpoint before collecting from
 The batch manifests bind game IDs, seeds, completed trace hashes and collection weights. In `pooled-update/`, the target table maps pool indices to trace files by game ID and zero-based ply. Each checkpoint stores the Adam state, exact pass permutation and cursor. Each step log gives the move indices actually applied. At the stopping point, `boundary.json` identifies the completed second batch and its collector checkpoint with the saved Adam moments. The second batch's update cursor is zero.
 
 `verification.json` includes timing, losses and ratio diagnostics. Losses are averaged over real moves, including the smaller tail in each pass. Ratio diagnostics count sampled internal decisions. A high ratio changes the clipped objective for a positive advantage, and a low ratio changes it for a negative advantage. Collection wall time includes worker startup, result transfer and shutdown. Replay measures forced trace replay, while backward includes activation recomputation. Other training wall time includes root outcome forwards, gradient checks, Adam and checkpoint publication. Phase wall times include downtime if a run is interrupted. RSS uses process lifetime high-water marks from `getrusage`, reported separately for the coordinator/trainer and the largest worker.
+
+
+### Milestone 3A measurements
+
+Pilot source `3c76d3b` ran on the reviewed baseline `c30914f`. The eight standard-position games are listed in stable game-ID order. Lengths count individual White or Black moves.
+
+| Game index | Batch 1 plies and outcome | Batch 2 plies and outcome |
+| --- | --- | --- |
+| 01 | 226, draw by insufficient material | 291, draw by insufficient material |
+| 02 | 124, Black checkmated White | 104, Black checkmated White |
+| 03 | 75, White checkmated Black | 163, White checkmated Black |
+| 04 | 149, White checkmated Black | 58, Black checkmated White |
+
+| Collection measurement | Batch 1 | Batch 2 |
+| --- | ---: | ---: |
+| Real moves | 574 | 616 |
+| Wall seconds | 1,826.65 | 1,660.36 |
+| Games/hour | 7.88 | 8.67 |
+| Real moves/second | 0.314 | 0.371 |
+| Mean share of visits to the most-visited root move | 25.22% | 25.15% |
+| Median share | 21.09% | 20.31% |
+| Largest collection worker peak RSS | 393.8 MiB | 329.6 MiB |
+
+Four collection workers each used one Torch intra-op and one inter-op thread. The single training process used the same thread settings. All 1,190 moves had 128 traversals and 128 root visits. The recorded first edge of every traversal reproduced the full root visit vector. Both training permutations covered all 574 game/ply pairs exactly once. The 72 Adam steps included 70 minibatches of 16 and two of 14. Every one of the 215 parameter states in Adam reached step 72.
+
+| Training diagnostic | Pass 1 | Pass 2 | Both |
+| --- | ---: | ---: | ---: |
+| PPO loss per real move | −0.002116 | 0.027065 | 0.012475 |
+| Outcome cross-entropy per real move | 1.022405 | 0.672903 | 0.847654 |
+| Mean absolute ratio deviation from 1 | 0.08583 | 0.17914 | 0.13249 |
+| Internal ratios outside [0.8, 1.2] | 11.94% | 28.01% | 19.97% |
+| Decisions where clipping changed the objective | 6.05% | 14.43% | 10.24% |
+
+The first minibatch's 4,958 same-weight decisions had maximum ratio error `8.88e-16`. Across 348,518 internal decision evaluations, ratios ranged from 0.11638 to 27.37793. Exactly 69,613 were outside the band and clipping changed 35,685 terms.
+
+Forced replay took 1,560.74 seconds and backward took 2,899.64 seconds. Elapsed training time was 5,565.78 seconds, including about 17 minutes of Mac sleep recorded during step 26. Training peak process RSS was 2.07 GiB. The coordinator's lifetime peak was 403.9 MiB after batch 1 and included training by the end of batch 2. RSS figures are per-process high-water marks.
+
+All four batch-2 collectors verified the SHA-256 of `pooled-update/update-000072.pt`, `4b56c6a258ba523f1b877a59222ccb7d2139c5c2d9baaf57be8e91f73d8976e7`. Its inference reload matched every trained tensor. Batch 2 identity `9ebfcd7ee630a1b2e3002b58a5ee043157045300c714afd36ccd017170cc8b7a` has update cursor zero. The run directory holds the per-game manifests, exact pass orders, phase measurements, and recovery checkpoint.
+
+The recovery fixture initially exposed a serialization difference in restored Adam metadata. Restoring the original sharing of Adam's dictionary keys made uninterrupted and resumed checkpoints byte-identical. On the two-game fixture the model, Adam state, move order and following batch identity matched. All 340 focused search-PPO, checkpoint, evaluator, PUCT and search-runner tests passed. The original one-game command reopened the milestone 2 checkpoint with its published SHA-256. Reopening the completed pilot with the recovery fix returned the same boundary and checkpoint hash.
+
+For the first B200 pilot, keep the search budget fixed and batch inference requests across independent games. Record realized inference batch sizes and real moves/second alongside games/hour, since lengths ranged from 58 to 291 plies. Time a replay and backward sample separately on that hardware before choosing a training budget. Backward consumed 65% of the combined CPU replay and backward time. Repeat the same-weight ratio check on the GPU execution path.

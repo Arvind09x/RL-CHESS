@@ -26,7 +26,8 @@ class CompletedGame:
     checkpoint_sha256: str
 
 
-def collect_game(directory, evaluator, checkpoint_sha256, *, seed, beta, start=None):
+def collect_game(directory, evaluator, checkpoint_sha256, *, seed, beta, start=None,
+                 execution=None, on_move=None):
     """Resume at a durable move boundary. Return only after chess adjudication."""
     directory = Path(directory)
     directory.mkdir(exist_ok=True, parents=True)
@@ -36,6 +37,8 @@ def collect_game(directory, evaluator, checkpoint_sha256, *, seed, beta, start=N
                     checkpoint_id=evaluator.checkpoint.checkpoint_id, seed=seed, beta=beta,
                     traversal_budget=TRAVERSALS, initial_fen=initial_fen, history_complete=state.history_complete,
                     opening=[m.uci() for m in state.board.move_stack])
+    if execution is not None:
+        settings["execution"] = execution
     settings_file = directory / "collection.json"
     if settings_file.exists():
         if _read(settings_file) != settings:
@@ -47,7 +50,8 @@ def collect_game(directory, evaluator, checkpoint_sha256, *, seed, beta, start=N
         ply = len(traces)
         path = directory / f"move-{ply:04d}.json"
         move_seed = turn_seed(seed, ply, "search-ppo")
-        if path.exists():
+        fresh = not path.exists()
+        if not fresh:
             record = _read(path)
             trace = MoveTrace.from_dict(record)
         else:
@@ -62,6 +66,8 @@ def collect_game(directory, evaluator, checkpoint_sha256, *, seed, beta, start=N
         apply_move(state, trace.played_move_id)
         traces.append(trace)
         move_hashes.append(digest(record))
+        if fresh and on_move is not None:
+            on_move(ply)
     if not traces:
         raise ValueError("self-play requires a nonterminal starting position")
     summary = dict(winner=ending.winner, ending=ending.ending_reason,

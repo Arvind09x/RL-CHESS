@@ -52,7 +52,7 @@ class BoundEvaluator:
 
 
 @contextmanager
-def collector_for(plan):
+def collector_for(plan, *, warmup_forwards=0, wrap_reference=None):
     execution = Execution.from_dict(plan["execution"])
     key = plan["checkpoint"]["sha256"]
     loaded = {}
@@ -65,8 +65,13 @@ def collector_for(plan):
         reference = RealEvaluator(path, device=plan["device"])
         if _sha256(path) != key:
             raise ValueError("checkpoint bytes changed during loading")
+        if warmup_forwards:
+            from chess_rl.adapter import make_state
+            inputs = [make_state() for _ in range(execution.batch_size)]
+            for _ in range(warmup_forwards):
+                reference(inputs)
         loaded["checkpoint"] = reference.checkpoint
-        return reference
+        return wrap_reference(reference) if wrap_reference is not None else reference
 
     with EvaluationCollector({key: factory}, batch_size=execution.batch_size,
                              games=execution.games_per_worker, max_wait_ms=execution.max_wait_ms,

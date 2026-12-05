@@ -6,7 +6,7 @@ import math
 import threading
 import time
 
-from chess_rl.adapter import make_state, terminal_result
+from chess_rl.adapter import TerminalResult, make_state, terminal_result
 
 
 class FixedBatchEvaluator:
@@ -94,7 +94,7 @@ class EvaluationCollector:
         self._queues = defaultdict(deque)
         self._closed, self._error = False, None
         self.metrics = dict(batches=0, requests=0, padded_slots=0, queue_seconds=0.0,
-                            inference_seconds=0.0, peak_pending=0, per_checkpoint={},
+                            inference_seconds=0.0, peak_pending=0, per_checkpoint={}, forward_fill={},
                             flush_counts=dict(full=0, all_waiting=0, deadline=0))
         self._startup = threading.Event()
         self._thread = threading.Thread(target=self._collect, name="match-model-owner", daemon=True)
@@ -229,7 +229,11 @@ class EvaluationCollector:
                         return
                     self.metrics['batches'] += 1
                     self.metrics['requests'] += len(batch)
-                    self.metrics['padded_slots'] += self.batch_size - sum(terminal_result(r.state) is None for r in batch)
+                    real = sum(not isinstance(result, TerminalResult) for result in outputs)
+                    if real:  # An all-terminal dispatch skips the network entirely.
+                        fill = self.metrics['forward_fill']
+                        fill[real] = fill.get(real, 0) + 1
+                        self.metrics['padded_slots'] += self.batch_size - real
                     self.metrics['inference_seconds'] += time.monotonic() - started
                     counts = self.metrics['per_checkpoint']
                     counts[checkpoint] = counts.get(checkpoint, 0) + len(batch)

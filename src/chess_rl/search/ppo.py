@@ -1,6 +1,6 @@
 """Record one serial stochastic PUCT search and differentiate its forced replay."""
 from dataclasses import dataclass
-from itertools import batched
+from itertools import batched, islice
 from math import isfinite, sqrt
 
 import numpy as np
@@ -9,8 +9,8 @@ from torch.utils.checkpoint import checkpoint
 
 from chess_rl.adapter import ChessState, TerminalResult, apply_move, make_state, terminal_result
 from chess_rl.contracts import MOVE_COUNT
-from .puct import Node, SearchConfig, backup, expand, puct_score, traverse
-from .real_evaluator import RealEvaluator, nonterminal_probabilities
+from .puct import Evaluator, Node, SearchConfig, backup, expand, puct_score, traverse
+from .real_evaluator import nonterminal_probabilities
 from .runner import TrainingExploration, root_visits, select_move
 
 TRAVERSALS = 128
@@ -57,10 +57,17 @@ class MoveTrace:
         if count != TRAVERSALS or visits != TRAVERSALS:
             raise ValueError(f"expected {TRAVERSALS} traversals and root visits, "
                              f"got {count} traversals and {visits} root visits")
+        counts = [0] * MOVE_COUNT
+        for traversal in self.traversals:
+            if not traversal.choices or not 0 <= traversal.choices[0].move_id < MOVE_COUNT:
+                raise ValueError("traversal must start with a valid root edge")
+            counts[traversal.choices[0].move_id] += 1
+        if tuple(counts) != self.root_visits:
+            raise ValueError("first edges disagree with recorded root visit vector")
 
 
 @torch.no_grad()
-def record_move(state: ChessState, evaluator: RealEvaluator, *, seed: int, beta: float,
+def record_move(state: ChessState, evaluator: Evaluator, *, seed: int, beta: float,
                 config: SearchConfig = SearchConfig()) -> MoveTrace:
     """Pre-expand a fresh root, sample every edge, then draw once from root visits."""
     if not isfinite(beta) or beta <= 0:
@@ -68,7 +75,6 @@ def record_move(state: ChessState, evaluator: RealEvaluator, *, seed: int, beta:
     if type(seed) is not int or seed < 0:
         raise ValueError("seed must be a nonnegative integer")
     rng = np.random.default_rng(seed)
-    evaluator.checkpoint.model.eval()
     root = Node(state)
     initial = expand(root, evaluator)
     if isinstance(initial, TerminalResult):
@@ -140,7 +146,7 @@ def _network_leaves(model, states, activation_checkpointing):
         yield _ReplayNode(state, p, (w[0] - w[2]).double(), ids)
 
 
-def _batched_leaves(root, trace, model, size, activation_checkpointing):
+def _batched_leaves(root, trace, model, size, activation_checkpointing, pad_leaf_batches):
     # The forced trace fixes the inputs in advance. Only network evaluation can
     # be grouped. PUCT decisions and value backups still run in their original order.
     def positions():
@@ -152,7 +158,13 @@ def _batched_leaves(root, trace, model, size, activation_checkpointing):
                     apply_move(state, choice.move_id)
                 yield state
     for group in batched(positions(), size):
-        yield from _network_leaves(model, group, activation_checkpointing)
+        # Match the collection kernel shape for a numerical diagnosis. Discard
+        # every padding row before exposing any node to the forced tree.
+        inputs = group
+        if pad_leaf_batches and len(group) < size:
+            inputs = group + (make_state(),) * (size - len(group))
+        nodes = _network_leaves(model, inputs, activation_checkpointing)
+        yield from islice(nodes, len(group))
 
 
 def _expand_replay(state, model, leaves, activation_checkpointing):
@@ -186,7 +198,7 @@ class MoveReplay:
 @torch.inference_mode(False)
 @torch.enable_grad()
 def replay_move(trace: MoveTrace, model: torch.nn.Module, *, leaf_batch_size: int = 1,
-                activation_checkpointing: bool = True) -> MoveReplay:
+                activation_checkpointing: bool = True, pad_leaf_batches: bool = False) -> MoveReplay:
     """Force each edge at current weights and back up each leaf before the next path."""
     trace.validate_budget()
     if type(leaf_batch_size) is not int or leaf_batch_size < 1:
@@ -195,7 +207,7 @@ def replay_move(trace: MoveTrace, model: torch.nn.Module, *, leaf_batch_size: in
         raise ValueError("beta must be finite and positive")
     model.eval()
     state = make_state(trace.initial_fen, trace.moves_uci, history_complete=trace.history_complete)
-    leaves = (_batched_leaves(state, trace, model, leaf_batch_size, activation_checkpointing)
+    leaves = (_batched_leaves(state, trace, model, leaf_batch_size, activation_checkpointing, pad_leaf_batches)
               if leaf_batch_size > 1 else None)
     root = _expand_replay(state, model, leaves, activation_checkpointing)
     if isinstance(root, TerminalResult):

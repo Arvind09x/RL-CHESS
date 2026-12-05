@@ -166,3 +166,35 @@ sbatch jobs/b200/benchmark-search-ppo-replay.sbatch
 ```
 
 The job runs three measured pairs. Under `runs/benchmarks/search-ppo-m3b-b200-<job-id>/`, `inputs.json` records the workload and runtime, `warmup-parity.json` records the numerical checks, and `pair-*.json` records each measurement and both losses. `comparison.json` reports per-variant medians and retained minus recomputed differences. Negative seconds mean retention saved time. Positive bytes mean retention used more GPU memory.
+
+## Fresh PPO collection on the B200
+
+Stage the frozen 3A checkpoint at `runs/train/search-ppo-m3a/pooled-update/update-000072.pt` relative to the cluster checkout. Its SHA-256 is `4b56c6a258ba523f1b877a59222ccb7d2139c5c2d9baaf57be8e91f73d8976e7`. From the repository root on the login node, pull the source, verify those bytes, and submit the comparison.
+
+```sh
+git pull --ff-only origin main && sha256sum -c jobs/b200/search-ppo-step72.sha256 && sbatch jobs/b200/benchmark-search-ppo-collection.sbatch
+```
+
+The job uses the policy-assigned device in `gpu-small`, the `student` account, four allocated CPUs, and the pinned `.venv-cuda-cu128`. Each mode uses one model-owning thread, 24 independent game threads and one Torch intra-op and inter-op thread. The benchmark freezes the same 24 game IDs, per-game seeds and standard starting FEN in `inputs.json` before play. Each game uses β = 0.35, runs its own 128 serial traversals per move and plays to chess adjudication. Batching off uses a fixed network batch of one. Batching on pads up to 16 real requests to 16 rows. Both use the same queue and flush policy.
+
+Read the single result using the job ID printed by Slurm.
+
+```sh
+job_id=12345  # replace with the submitted job ID
+cat "runs/benchmarks/search-ppo-collection-${job_id}/comparison.json"
+```
+
+- `modes.off` and `modes.on` report moves per second from dispatch through the last completed game journal, with elapsed time, total moves, individual plies and outcomes. `speedup_on_over_off` divides the two rates. Two owner-thread warm-up forwards per mode, replay, recovery and profiling are outside that interval. Every submission requires a fresh output directory.
+- `collector.forward_fill` maps the number of real nonterminal inputs to the number of forwards with that fill. `actual_requests_per_forward` excludes padded rows. `phases` counts committed moves and wall seconds during ramp-up, with at least 16 active games, and during the tail. Collection peak allocated bytes and the hardware record identify the measured device and MIG slice.
+- `replay` verifies the full 4,352-entry root vector against first edges in every stored move. It samples one seeded ply per game in sorted ID order and checks every conditional likelihood ratio using the trainer's single-position parity shape. A ratio error above `1e-6` fails verification. For a failed batch-16 sample, the report also replays its ordered trace with fixed 16-row forwards and records both errors and observed shapes. The primary failure stays visible. Both modes retain their traces. Numerical failures produce the comparison and a nonzero job exit.
+- `recovery` compares each of two distinct concurrent fixture games with its own isolated trace at that mode's fixed batch shape. The probe interrupts after the first journaled move, reopens a new evaluator, and checks the preserved move bytes and completed trace identities.
+- `profile` runs a separate first ply for each of the 24 games in each mode. It reports queue wait, fill, the leading functions by self and cumulative thread CPU time for one game thread, and elapsed and thread CPU seconds for input preparation, network forward and output processing across up to 32 evaluator forwards after eight initial forwards. `network_cuda_ms` is summed CUDA-stream elapsed time around the network calls in those sampled forwards. Compare it with `owner_sample_wall_seconds`, input preparation (including encoding), and the game-thread hotspots. Queue wait can overlap across games. The primary run collects timestamps per committed move and queue counters without profiling hooks.
+
+For a local end-to-end smoke, use the same step-72 checkpoint with two short rule-ending FENs, 24 game IDs, and the production batch shapes.
+
+```sh
+PYTHONPATH=src:. .venv/bin/python scripts/benchmark_search_ppo_collection.py \
+  --device cpu --fixture --output runs/benchmarks/search-ppo-collection-cpu-smoke
+```
+
+The pinned Mac CPU fixture produced 72 real moves per mode. All 144 stored root vectors matched, and both recovery probes reproduced their isolated game traces. Single-position replay checked 5,207 conditional decisions in each mode. The maximum absolute ratio error was `8.88e-16` for batch one and `1.66e-6` for batch 16. Ten of the 24 batch-16 samples exceeded the `1e-6` gate. Replaying those same 2,477 decisions with fixed 16-row forwards reduced the maximum to `8.88e-16`. The CPU smoke therefore exits with a recorded replay failure. The B200 job performs its own checks on its fresh standard-position games.

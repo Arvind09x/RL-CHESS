@@ -126,10 +126,12 @@ class _ReplayNode:
         self.value_sums[index] = self.value_sums[index] + parent_value
 
 
-def _network_leaves(model, states):
-    # Activation checkpointing keeps the graph small across a whole move.
-    priors, wdl, masks = checkpoint(nonterminal_probabilities, model, states,
-                                   use_reentrant=False, preserve_rng_state=False)
+def _network_leaves(model, states, activation_checkpointing):
+    if activation_checkpointing:
+        priors, wdl, masks = checkpoint(nonterminal_probabilities, model, states,
+                                        use_reentrant=False, preserve_rng_state=False)
+    else:
+        priors, wdl, masks = nonterminal_probabilities(model, states)
     for i, state in enumerate(states):
         mask = masks[i]
         ids = tuple(mask.nonzero().flatten().tolist())
@@ -138,7 +140,7 @@ def _network_leaves(model, states):
         yield _ReplayNode(state, p, (w[0] - w[2]).double(), ids)
 
 
-def _batched_leaves(root, trace, model, size):
+def _batched_leaves(root, trace, model, size, activation_checkpointing):
     # The forced trace fixes the inputs in advance. Only network evaluation can
     # be grouped. PUCT decisions and value backups still run in their original order.
     def positions():
@@ -150,15 +152,15 @@ def _batched_leaves(root, trace, model, size):
                     apply_move(state, choice.move_id)
                 yield state
     for group in batched(positions(), size):
-        yield from _network_leaves(model, group)
+        yield from _network_leaves(model, group, activation_checkpointing)
 
 
-def _expand_replay(state, model, leaves):
+def _expand_replay(state, model, leaves, activation_checkpointing):
     outcome = terminal_result(state)
     if outcome is not None:
         return outcome
     if leaves is None:
-        return next(_network_leaves(model, [state]))
+        return next(_network_leaves(model, [state], activation_checkpointing))
     leaf = next(leaves, None)
     if leaf is None or leaf.state.board.move_stack != state.board.move_stack:
         raise ValueError("recorded expansion order disagrees with replay")
@@ -183,7 +185,8 @@ class MoveReplay:
 
 @torch.inference_mode(False)
 @torch.enable_grad()
-def replay_move(trace: MoveTrace, model: torch.nn.Module, *, leaf_batch_size: int = 1) -> MoveReplay:
+def replay_move(trace: MoveTrace, model: torch.nn.Module, *, leaf_batch_size: int = 1,
+                activation_checkpointing: bool = True) -> MoveReplay:
     """Force each edge at current weights and back up each leaf before the next path."""
     trace.validate_budget()
     if type(leaf_batch_size) is not int or leaf_batch_size < 1:
@@ -192,8 +195,9 @@ def replay_move(trace: MoveTrace, model: torch.nn.Module, *, leaf_batch_size: in
         raise ValueError("beta must be finite and positive")
     model.eval()
     state = make_state(trace.initial_fen, trace.moves_uci, history_complete=trace.history_complete)
-    leaves = _batched_leaves(state, trace, model, leaf_batch_size) if leaf_batch_size > 1 else None
-    root = _expand_replay(state, model, leaves)
+    leaves = (_batched_leaves(state, trace, model, leaf_batch_size, activation_checkpointing)
+              if leaf_batch_size > 1 else None)
+    root = _expand_replay(state, model, leaves, activation_checkpointing)
     if isinstance(root, TerminalResult):
         raise ValueError("replay requires a nonterminal root")
     current, old = [], []
@@ -214,7 +218,7 @@ def replay_move(trace: MoveTrace, model: torch.nn.Module, *, leaf_batch_size: in
                     raise ValueError("trace continued beyond a new leaf")
                 child_state = node.state.copy()
                 apply_move(child_state, choice.move_id)
-                node.children[index] = _expand_replay(child_state, model, leaves)
+                node.children[index] = _expand_replay(child_state, model, leaves, activation_checkpointing)
             node = node.children[index]
         reason = node.ending_reason if isinstance(node, TerminalResult) else None
         if (not path or first_visit != traversal.expanded_leaf or reason != traversal.terminal_reason

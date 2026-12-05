@@ -115,12 +115,16 @@ def test_real_game_resume_update_and_inference(tmp_path, monkeypatch):
     # private-head gradients within CPU float32 batch-kernel rounding error.
     trace = game.traces[0]
     outputs, heads = [], list(initial.model.policy_head.parameters()) + list(initial.model.wdl_head.parameters())
-    for batch in (1, 8):
-        replay = replay_move(trace, initial.model, leaf_batch_size=batch)
-        grads = torch.autograd.grad(replay.ppo_loss(.75, clip_epsilon=.2), heads)
+    for batch, options in ((1, {}), (8, {}), (8, {"activation_checkpointing": False})):
+        replay = replay_move(trace, initial.model, leaf_batch_size=batch, **options)
+        backward_forwards = []
+        with initial.model.register_forward_pre_hook(lambda *_: backward_forwards.append(True)):
+            grads = torch.autograd.grad(replay.ppo_loss(.75, clip_epsilon=.2), heads)
+        assert bool(backward_forwards) == options.get("activation_checkpointing", True)
         outputs.append((replay.log_probs.detach(), torch.cat([g.flatten() for g in grads])))
     torch.testing.assert_close(outputs[0][0], outputs[1][0], rtol=0, atol=2e-5)
     torch.testing.assert_close(outputs[0][1], outputs[1][1], rtol=2e-4, atol=2e-5)
+    torch.testing.assert_close(outputs[1], outputs[2], rtol=1e-5, atol=1e-6)
 
     settings = TrainSettings(batch_size=3, leaf_batch_size=8)
     straight, interrupted = tmp_path / "straight", tmp_path / "interrupted"

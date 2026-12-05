@@ -124,7 +124,7 @@ def shuffled_order(identity, move_count, seed, pass_index, batch_size):
 @torch.inference_mode(False)
 @torch.enable_grad()
 def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, leaf_batch_size=1,
-                     check_behavior=False, timing=None):
+                     check_behavior=False, timing=None, activation_checkpointing=True):
     """Accumulate one move at a time at fixed weights, then take one optimizer step."""
     if not samples or not isfinite(value_weight) or value_weight <= 0:
         raise ValueError("a nonempty minibatch and a positive finite outcome weight are required")
@@ -136,6 +136,13 @@ def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, l
     count = len(samples)
     metrics = dict(decisions=0, max_abs_ratio_deviation=0.)
     if timing is not None:
+        device = next(model.parameters()).device
+
+        def timestamp():
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            return perf_counter()
+
         timing.update(replay_seconds=0., backward_seconds=0.)
         metrics.update(sum_abs_ratio_deviation=0., ratios_outside=0, terms_changed=0,
                        min_ratio=1e300, max_ratio=0.)
@@ -144,13 +151,16 @@ def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, l
             trace = sample.trace
             # At the collection weights, use the same single-position forward as the
             # frozen evaluator and check every likelihood before the first update.
-            started = perf_counter()
-            replay = replay_move(trace, model, leaf_batch_size=1 if check_behavior else leaf_batch_size)
+            if timing is not None:
+                started = timestamp()
+            replay = replay_move(trace, model, leaf_batch_size=1 if check_behavior else leaf_batch_size,
+                                 activation_checkpointing=activation_checkpointing)
+            if timing is not None:
+                timing["replay_seconds"] += timestamp() - started
             ratios = replay.ratios.detach()
             deviation = (ratios - 1).abs()
             ratio_error = deviation.max().item()
             if timing is not None:
-                timing["replay_seconds"] += perf_counter() - started
                 low, high = ratios < 1 - clip_epsilon, ratios > 1 + clip_epsilon
                 metrics["ratios_outside"] += (low | high).sum().item()
                 metrics["terms_changed"] += ((low & (sample.advantage < 0)) |
@@ -178,10 +188,11 @@ def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, l
             loss = (actor + value_weight * outcome) / count
             if not torch.isfinite(loss):
                 raise ValueError("nonfinite PPO minibatch loss")
-            started = perf_counter()
+            if timing is not None:
+                started = timestamp()
             loss.backward()
             if timing is not None:
-                timing["backward_seconds"] += perf_counter() - started
+                timing["backward_seconds"] += timestamp() - started
             actor_sum += actor.item()
             outcome_sum += outcome.item()
         grads = [p.grad for p in model.parameters()]

@@ -131,3 +131,38 @@ All four batch-2 collectors verified the SHA-256 of `pooled-update/update-000072
 The recovery fixture initially exposed a serialization difference in restored Adam metadata. Restoring the original sharing of Adam's dictionary keys made uninterrupted and resumed checkpoints byte-identical. On the two-game fixture the model, Adam state, move order and following batch identity matched. All 340 focused search-PPO, checkpoint, evaluator, PUCT and search-runner tests passed. The original one-game command reopened the milestone 2 checkpoint with its published SHA-256. Reopening the completed pilot with the recovery fix returned the same boundary and checkpoint hash.
 
 For the first B200 pilot, keep the search budget fixed and batch inference requests across independent games. Record realized inference batch sizes and real moves/second alongside games/hour, since lengths ranged from 58 to 291 plies. Time a replay and backward sample separately on that hardware before choosing a training budget. Backward consumed 65% of the combined CPU replay and backward time. Repeat the same-weight ratio check on the GPU execution path.
+
+## Milestone 3B saved-trace benchmark
+
+This experiment uses 3A's first pooled update. The benchmark verifies the SHA-256 of the original R1-mix weights and a pinned digest of the 16 pool indices, target rows and trace contents in update order. The workload contains 4,958 decisions across four games. Every move has 128 traversals and 128 root visits.
+
+From the repository root, run the CPU smoke check into a fresh directory.
+
+```sh
+.venv/bin/python -u scripts/benchmark_search_ppo_replay.py --device cpu \
+  --output runs/benchmarks/search-ppo-m3b-cpu-check
+```
+
+The CPU run first replays every move one leaf at a time, compares each complete root visit vector with its recording, and requires the maximum absolute ratio error to be at most `1e-6`. This phase writes `cpu-parity.json`. Both the CPU and GPU comparisons then call the production minibatch update with up to eight leaves per forward. Each invocation starts at the pinned weights with a fresh, empty Adam optimizer, learning rate `1e-5`, PPO clip `0.2` and outcome weight `1`. The model runs in eval mode with FP32 weights and the production float64 PUCT calculations.
+
+Each variant warms up on the entire minibatch. During these disposable updates the benchmark captures every accumulated parameter gradient immediately before Adam steps. It checks both loss components and every gradient element with `atol=1e-6`, `rtol=1e-5` against the recomputation variant. Gradient capture, host copies and comparisons finish before measurement. Each timed pair checks both losses again and alternates which variant goes first across repeats.
+
+On the local CPU, all 16 visit vectors matched and the maximum single-position ratio error was `8.88e-16`. At eight leaves per forward, both variants produced PPO loss `-0.23774164009127835` and outcome loss `1.3603485342173371`. The maximum absolute difference across all 215 parameter gradient tensors was zero.
+
+Forced-replay time covers the production replay call, including ordered search decisions and root-count validation. Backward time covers the 16 backward calls, including any activation recomputation. The whole-update clock also covers the root outcome forwards, diagnostics, gradient checks, one Adam step and gradient clearing. CUDA synchronizes at the start and end of each interval. Peak allocated bytes include live model, activation, gradient and optimizer tensors, with the CUDA peak counter reset immediately before each update. Model loading, optimizer construction and JSON I/O occur outside measurement.
+
+### Stage and run on the B200
+
+Use this checkout's source and Slurm job with the project's pinned `.venv-cuda-cu128` environment. Stage these inputs under the same paths relative to the repository root.
+
+- `runs/train/r1-mix/update-002303.pt` with SHA-256 `32045b10679e0b98a5a1dbbc08d05024b695c2efc0df16d565a3df13ffc3fbf2`
+- `runs/train/search-ppo-m3a/pooled-update/update-000001.json` and `targets.json` from the same directory
+- `runs/train/search-ppo-m3a/batch-01/`. For a minimal transfer, only the 16 move files listed in the CPU run's `inputs.json` are required from this directory.
+
+Submit from the staged repository root.
+
+```sh
+sbatch jobs/b200/benchmark-search-ppo-replay.sbatch
+```
+
+The job runs three measured pairs. Under `runs/benchmarks/search-ppo-m3b-b200-<job-id>/`, `inputs.json` records the workload and runtime, `warmup-parity.json` records the numerical checks, and `pair-*.json` records each measurement and both losses. `comparison.json` reports per-variant medians and retained minus recomputed differences. Negative seconds mean retention saved time. Positive bytes mean retention used more GPU memory.

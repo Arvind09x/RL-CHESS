@@ -79,6 +79,7 @@ def main():
     parser.add_argument("--device", choices=("cuda:0", "cpu"), default=None)
     parser.add_argument("--games-per-rollout", type=int, default=24)
     parser.add_argument("--rollouts", type=int, default=1, help="total number of rollouts including completed ones")
+    parser.add_argument("--replay-mode", choices=("reference", "prepared", "prepared-root"), default="reference")
     parser.add_argument("--recompute", action="store_true", help="checkpoint replay activations in fast mode")
     mode.add_argument("--pilot", action="store_true", help="run the bounded four-game, two-batch CPU pilot")
     parser.add_argument("--workers", type=int, default=4, help="parallel game workers in pilot mode")

@@ -92,3 +92,46 @@ PYTHONPATH=src:. OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 .venv/bin/python \
   scripts/benchmark_search_ppo_fast.py --cpu-fixture \
   --output runs/benchmarks/search-ppo-fast-cpu-repeat
 ```
+
+## Compare training replay on completed rollout 1
+
+From the B200 checkout with the benchmark changes applied, submit one job.
+
+```sh
+cd ~/projects/RL-Chess && sbatch jobs/b200/benchmark-rollout-replay.sbatch
+```
+
+The result is `runs/benchmarks/rollout-0001-replay-JOBID/comparison.json`. The job verifies the frozen P checkpoint, the completed rollout boundary, all 24 game journals, pooled GAE targets, and the saved minibatch orders. It opens the final checkpoint and checks the restored Adam state at step 338. The job reads existing checkpoints and performs disposable updates in memory. Its only result file is the JSON report, written incrementally in a fresh directory.
+
+The comparison covers three replay modes.
+
+| Mode | Training work |
+| --- | --- |
+| `reference` | Current production trainer, including the single-position outcome forward. |
+| `prepared` | Encode each expanded position once. Keep losslessly compressed FP32 inputs, sorted legal IDs, selected edges, historical counts and terminal values in host memory. Rebuild legal masks and gather legal priors using the known IDs at the recorded batch shape. |
+| `prepared-root` | Run prepared replay and use its differentiable root logits for outcome supervision. This replaces the separate single-position forward and backward with the root row of the padded search batch. |
+
+Every replay evaluates the current network and computes PUCT probabilities and value sums in traversal order. Each backup remains connected to its leaf's current value. Production caches are indexed by move in the pooled batch, populated on first use and released on the last pass. A resumed process can rebuild its remaining entries from the journals.
+
+### Read the comparison
+
+- **Profile.** Three saved moves span low, median and high decision counts in the sample. The synchronized diagnostic separates board reconstruction, features and masks including transfer, network forward, recovery of legal IDs on the host, conditional PUCT, backups and residual work. The timed updates run separately with the trainer's normal timing instrumentation.
+- **Correctness.** Every timed move, plus a selected promotion if available, gets frozen and updated ratio checks against reference replay. Frozen checks enforce the absolute `1e-6` bound. Updated checks use reference ratios at the same weights. A complete minibatch from each pass compares mean actor and outcome losses, all parameter gradients, updated parameters, Adam moments and step counters at the repository tolerances. All timed batches also compare losses. The report records failures for each candidate independently.
+- **Measured work.** For each pass the job takes four full 16-move updates and the original two-move final update. Each variant starts at the actual preceding checkpoint, or P with fresh Adam for update 1. The job rotates variant order. The ten updates cover 132 move occurrences per variant. Per-update wall time includes diagnostics, backward and Adam. Checkpoint loading, correctness comparisons and checkpoint publication sit outside this interval. The measured sample total charges preparation once per distinct sampled move. The cache section also measures preparation for all 2,690 moves in first-pass shuffle order, cache object and buffer size, process peak RSS and the corresponding dense FP32 feature size.
+- **Projected rollout.** The report applies the paired full-minibatch time difference to 168 full updates in each pass, uses the measured final partial update from each pass, and subtracts the measured full-cache preparation cost once. Collection, checkpoint writes and the other historical overheads keep their rollout-1 costs. The baseline comes from the completed boundary on a fresh run, or the recorded 76m 58s cycle if the boundary covers a resumed invocation. The fastest eligible projection determines `recommended_mode`. If both candidates fail correctness or project a slowdown, it returns `reference`.
+
+### Continue PPO-1
+
+For rollout 2 use the mode named in the B200 result. For example, a winning `prepared-root` result uses the following command.
+
+```sh
+cd ~/projects/RL-Chess && sbatch jobs/b200/train-search-ppo.sbatch 2 prepared-root
+```
+
+Using `2` alone selects reference replay. The driver reopens `runs/train/ppo-1`, verifies `rollout-0001/trained.json` and its checkpoint digest, and collects rollout 2 at the weights from `rollout-0001/training/update-000338.pt`. The trainer restores that checkpoint's Adam moments and step counters. The first rollout-2 update is local file `rollout-0002/training/update-000001.pt` with cumulative Adam step 339.
+
+The local counterpart uses `--cpu-fixture` and the existing 72-move step-72 journals. Its two timed 16-move batches use the first minibatch of each fixture permutation. The fixture provides one saved update, so the second batch starts at that update. The CPU report covers fixture correctness and timing. Rollout-1 estimates require the B200 job.
+
+On the Mac, the two 16-move fixture updates took **15.19 s** with reference replay, **14.78 s** with prepared replay and **12.26 s** with prepared replay plus root WDL reuse. Both candidates include 0.158 s of preparation for the 25 distinct sampled moves. The combined change saved 2.93 s (19.3%) on this workload. Preparing all 72 fixture moves took 0.452 s. The host cache occupied at most 4.07 MiB, compared with 43.81 MiB for dense FP32 features alone.
+
+Frozen and updated replay each matched all 5,964 reference ratios. The maximum frozen deviation from one was 8.88e-16 and the maximum updated deviation was 0.0874. Both loss comparisons passed. Prepared replay alone matched the reference gradients and Adam update exactly. Across both checked minibatches, root WDL reuse had maximum absolute differences of 1.31e-8 across 215 gradient tensors and 1.20e-7 across updated parameter tensors. All 645 Adam-state tensors passed the repository tolerances. [Local CPU comparison](../../runs/benchmarks/rollout-0001-replay-cpu-verified/comparison.json)

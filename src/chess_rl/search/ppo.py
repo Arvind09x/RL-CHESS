@@ -108,6 +108,12 @@ def record_move(state: ChessState, evaluator: Evaluator, *, seed: int, beta: flo
                      tuple(root_visits(root).tolist()), move_id)
 
 
+def conditional_log_prob(priors, value_sums, counts, scale, index, config, beta):
+    q = torch.where(counts > 0, torch.stack(value_sums) / counts.clamp_min(1), config.unvisited_value)
+    scores = q + config.c_puct * priors * scale / (1 + counts)
+    return torch.log_softmax((scores - scores.max()) / beta, dim=0)[index]
+
+
 class _ReplayNode:
     def __init__(self, state, priors, value, move_ids):
         self.state = state
@@ -120,16 +126,17 @@ class _ReplayNode:
 
     def log_prob(self, index, config, beta):
         counts = self.priors.new_tensor(self.visits)
-        q = torch.where(counts > 0, torch.stack(self.value_sums) / counts.clamp_min(1),
-                        config.unvisited_value)
-        scale = sqrt(max(1, sum(self.visits)))
-        scores = q + config.c_puct * self.priors * scale / (1 + counts)
-        return torch.log_softmax((scores - scores.max()) / beta, dim=0)[index]
+        return conditional_log_prob(self.priors, self.value_sums, counts, sqrt(max(1, sum(self.visits))),
+                                    index, config, beta)
 
     def backup(self, index, parent_value):
         self.visits[index] += 1
         # Replace the sum. Earlier decisions retain the value they actually saw.
         self.value_sums[index] = self.value_sums[index] + parent_value
+
+
+def _legal_ids(mask):
+    return tuple(mask.nonzero().flatten().tolist())
 
 
 def _network_leaves(model, states, activation_checkpointing):
@@ -140,7 +147,7 @@ def _network_leaves(model, states, activation_checkpointing):
         priors, wdl, masks = nonterminal_probabilities(model, states)
     for i, state in enumerate(states):
         mask = masks[i]
-        ids = tuple(mask.nonzero().flatten().tolist())
+        ids = _legal_ids(mask)
         # Match RealEvaluator's float32 public outputs, then the engine's float64 PUCT.
         p, w = priors[i, mask].float().double(), wdl[i].float()
         yield _ReplayNode(state, p, (w[0] - w[2]).double(), ids)
@@ -184,6 +191,7 @@ class MoveReplay:
     log_probs: torch.Tensor
     ratios: torch.Tensor
     root_visits: tuple[int, ...]
+    root_logits: torch.Tensor | None = None
 
     def ppo_loss(self, advantage: float, *, clip_epsilon: float) -> torch.Tensor:
         """Minimization loss for one real move. Its final visit draw has no ratio."""

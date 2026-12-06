@@ -184,6 +184,17 @@ def test_rollout_driver_resumes_first_step_and_freezes_latest_weights(tmp_path, 
             driver.run_fast(args)
     first = tmp_path / "rollout-0001/training/update-000001.pt"
     committed = _sha256(first)
+    args.rollouts = 1
+    driver.run_fast(args)
+    args.rollouts = 2
+    args.replay_mode = "prepared-root"
+    from chess_rl.training import search_ppo as trainer
+    prepared = []
+    def counted(trace):
+        prepared.append(trace.seed)
+        return prepare(trace)
+    prepare = trainer.prepare_move
+    monkeypatch.setattr(trainer, "prepare_move", counted)
     driver.run_fast(args)
     assert _sha256(first) == committed
     first_boundary = _read(tmp_path / "rollout-0001/trained.json")
@@ -194,6 +205,8 @@ def test_rollout_driver_resumes_first_step_and_freezes_latest_weights(tmp_path, 
     assert boundary["timing"]["fresh_rollout"] and boundary["timing"]["games"] == 1
     assert boundary["timing"]["elapsed_seconds"] == pytest.approx(
         boundary["timing"]["collection_seconds"] + boundary["timing"]["training_seconds"])
+    assert len(prepared) == len(set(prepared)) == boundary["timing"]["real_moves"]
+    assert _read(second / "training/training.json")["prior_optimizer_steps"] == 2
     payload = torch.load(second / "training" / boundary["checkpoint"], weights_only=True)
     assert payload["training"]["progress"]["step"] == 4
 

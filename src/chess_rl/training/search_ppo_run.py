@@ -78,7 +78,8 @@ def run_fast(args):
             previous = restore_training(path, expected_config=frozen.config, expected_provenance=frozen.provenance,
                                         expected_ppo_batch=frozen.provenance["trace_batch_sha256"])
         _, path = train_batch(folder / "training", games, frozen, sha, settings,
-                              previous_update=previous, retain=not args.recompute)
+                              previous_update=previous, retain=not args.recompute,
+                              replay_mode=getattr(args, "replay_mode", "reference"))
         new_sha = _sha256(path)
         finished = perf_counter()
         timing = dict(fresh_rollout=fresh, games=len(games), real_moves=report["total_real_moves"],

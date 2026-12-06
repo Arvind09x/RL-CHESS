@@ -12,6 +12,7 @@ import torch
 from chess_rl.adapter import apply_move, encode_position, make_state, terminal_result
 from chess_rl.evaluation.matches import digest, turn_seed
 from chess_rl.search.ppo import MoveTrace, TRAVERSALS, record_move, replay_move
+from chess_rl.search.prepared_ppo import prepare_move, replay_prepared
 from chess_rl.search.puct import SearchConfig
 from chess_rl.selfplay import _read, _write
 from chess_rl.selfplay_execution import Execution
@@ -184,14 +185,20 @@ def _observe_replay(model, row):
 @torch.inference_mode(False)
 @torch.enable_grad()
 def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, leaf_batch_size=1,
-                     check_behavior=False, timing=None, activation_checkpointing=True, verify_moves=None):
+                     check_behavior=False, timing=None, activation_checkpointing=True, verify_moves=None,
+                     prepared=None, reuse_root=False):
     """Accumulate at fixed weights. Verification records each move and stops before Adam."""
     if verify_moves is not None and (not check_behavior or len(verify_moves) != len(samples)):
         raise ValueError("verification requires the initial behavior check and one row per sample")
     if not samples or not isfinite(value_weight) or value_weight <= 0:
         raise ValueError("a nonempty minibatch and a positive finite outcome weight are required")
-    for sample in samples:
-        sample.trace.validate_budget()
+    if prepared is None:
+        if reuse_root:
+            raise ValueError("root reuse requires prepared replay")
+        for sample in samples:
+            sample.trace.validate_budget()
+    elif len(prepared) != len(samples) or any(p.trace is not s.trace for p, s in zip(prepared, samples)):
+        raise ValueError("prepared moves do not match minibatch order")
     model.eval()
     optimizer.zero_grad(set_to_none=True)
     diagnostics = []
@@ -230,9 +237,10 @@ def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, l
             if timing is not None:
                 started = timestamp()
             with _observe_replay(model, row):
-                replay = replay_move(trace, model, leaf_batch_size=size,
-                                     pad_leaf_batches=sample.collection_batch_size is not None,
-                                     activation_checkpointing=activation_checkpointing)
+                options = dict(leaf_batch_size=size, pad_leaf_batches=sample.collection_batch_size is not None,
+                               activation_checkpointing=activation_checkpointing)
+                replay = (replay_move(trace, model, **options) if prepared is None
+                          else replay_prepared(prepared[i], model, **options))
             if timing is not None:
                 finish_interval("replay_seconds", started)
             ratios = replay.ratios.detach()
@@ -243,9 +251,12 @@ def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, l
                            decisions=ratios.numel())
             metrics["decisions"] += ratios.numel()
             actor = replay.ppo_loss(sample.advantage, clip_epsilon=clip_epsilon)
-            state = make_state(trace.initial_fen, trace.moves_uci, history_complete=trace.history_complete)
-            features = torch.from_numpy(encode_position(state).features[None]).to(next(model.parameters()))
-            _, logits = model(features)
+            if reuse_root:
+                logits = replay.root_logits
+            else:
+                state = make_state(trace.initial_fen, trace.moves_uci, history_complete=trace.history_complete)
+                features = torch.from_numpy(encode_position(state).features[None]).to(next(model.parameters()))
+                _, logits = model(features)
             target = torch.zeros_like(logits)
             target[0, sample.outcome_class] = 1
             outcome = soft_wdl_cross_entropy(logits, target)
@@ -334,16 +345,16 @@ def batch_identity(games):
 
 
 def train_batch(directory, games, initial_checkpoint, source_sha256, settings, *, stop_after_updates=None,
-                verify_first=None, previous_update=None, retain=False):
+                verify_first=None, previous_update=None, retain=False, replay_mode="reference"):
     """Pool in game ID and ply order. With a verification dict, check only the frozen first batch."""
     if not games or not all(isinstance(key, str) and key for key in games):
         raise ValueError("a batch requires named games")
     return _train(directory, sorted(games.items()), batch_identity(games), initial_checkpoint,
-                  source_sha256, settings, stop_after_updates, verify_first, previous_update, retain)
+                  source_sha256, settings, stop_after_updates, verify_first, previous_update, retain, replay_mode)
 
 
 def _train(directory, games, identity, initial_checkpoint, source_sha256, settings, stop_after_updates,
-           verify_first=None, previous_update=None, retain=False):
+           verify_first=None, previous_update=None, retain=False, replay_mode="reference"):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     pooled = games[0][0] is not None
@@ -374,6 +385,11 @@ def _train(directory, games, identity, initial_checkpoint, source_sha256, settin
             raise ValueError("optimizer continuation differs from collection checkpoint")
         offset = previous_update.progress.step
         run["prior_optimizer_steps"] = offset
+    if replay_mode not in ("reference", "prepared", "prepared-root"):
+        raise ValueError("unknown replay mode")
+    if replay_mode != "reference":
+        run["replay_mode"] = replay_mode
+    cache = {}
     if retain:
         run["retain_activations"] = True
     for name, value in (("training.json", run), ("targets.json", targets)):
@@ -422,6 +438,14 @@ def _train(directory, games, identity, initial_checkpoint, source_sha256, settin
                 options = dict(clip_epsilon=settings.clip_epsilon, value_weight=settings.value_weight,
                                leaf_batch_size=settings.leaf_batch_size, check_behavior=step == 1,
                                timing=timing, verify_moves=rows)
+                if replay_mode != "reference":
+                    for i in indices:
+                        if i not in cache:
+                            cache[i] = prepare_move(samples[i].trace)
+                    options.update(prepared=[cache[i] for i in indices], reuse_root=replay_mode == "prepared-root")
+                    if pass_index == 1:
+                        for i in indices:
+                            del cache[i]
                 try:
                     metrics = update_minibatch(model, optimizer, minibatch, **options,
                                                activation_checkpointing=not retain)

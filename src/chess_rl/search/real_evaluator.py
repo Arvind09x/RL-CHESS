@@ -62,6 +62,12 @@ def nonterminal_probabilities(model, states):
 
 
 def _probabilities(model, features, masks):
+    priors, wdl, _ = policy_and_value(model, features, masks)
+    return priors, wdl, masks
+
+
+def policy_and_value(model, features, masks):
+    """Shared differentiable forward, including the raw outcome logits."""
     validate_legal_support(masks)
     model.eval()
     policy_logits, wdl_logits = model(features)
@@ -69,7 +75,7 @@ def _probabilities(model, features, masks):
     finite_matrix(wdl_logits, "WDL logits", len(WDL_ORDER))
     if policy_logits.shape[0] != len(features) or wdl_logits.shape[0] != len(features):
         raise ValueError("model output batch must match nonterminal inputs")
-    return legal_policy_probs(policy_logits, masks), torch.softmax(wdl_logits, dim=1), masks
+    return legal_policy_probs(policy_logits, masks), torch.softmax(wdl_logits, dim=1), wdl_logits
 
 
 class RealEvaluator:

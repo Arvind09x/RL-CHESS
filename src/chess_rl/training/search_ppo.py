@@ -1,4 +1,6 @@
 """Frozen-policy game collection and shuffled search-PPO updates."""
+from collections import Counter
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from math import isfinite
 from pathlib import Path
@@ -12,9 +14,13 @@ from chess_rl.evaluation.matches import digest, turn_seed
 from chess_rl.search.ppo import MoveTrace, TRAVERSALS, record_move, replay_move
 from chess_rl.search.puct import SearchConfig
 from chess_rl.selfplay import _read, _write
+from chess_rl.selfplay_execution import Execution
 from .checkpoints import PPOOrder, load_inference, restore_training, save_checkpoint
 from .losses import soft_wdl_cross_entropy
 from .trainer import LossWeights, finite_tensors
+
+
+RATIO_ATOL = 1e-6
 
 
 @dataclass(frozen=True)
@@ -24,6 +30,7 @@ class CompletedGame:
     ending: str
     identity: str
     checkpoint_sha256: str
+    collection_batch_size: int | None = None
 
 
 def collect_game(directory, evaluator, checkpoint_sha256, *, seed, beta, start=None,
@@ -45,13 +52,35 @@ def collect_game(directory, evaluator, checkpoint_sha256, *, seed, beta, start=N
             raise ValueError("collection checkpoint, opening or search settings changed")
     else:
         _write(settings_file, settings)
+    return _game_records(directory, settings, state, evaluator=evaluator, on_move=on_move)
+
+
+def load_completed_game(directory, checkpoint_sha256, checkpoint_id):
+    """Open a frozen journal read-only, verifying each move and the completed boundary."""
+    directory = Path(directory)
+    settings = _read(directory / "collection.json")
+    if (settings["schema"] != "search-ppo-game-v1" or settings["traversal_budget"] != TRAVERSALS
+            or settings["checkpoint_sha256"] != checkpoint_sha256 or settings["checkpoint_id"] != checkpoint_id):
+        raise ValueError(f"unexpected collection or checkpoint identity in {directory}")
+    state = make_state(settings["initial_fen"], settings["opening"], history_complete=settings["history_complete"])
+    return _game_records(directory, settings, state, evaluator=None, on_move=None)
+
+
+def _game_records(directory, settings, state, *, evaluator, on_move):
+    batch_size = None
+    if "execution" in settings:
+        execution = settings["execution"]
+        batch_size = Execution.from_dict(execution["queue"]).batch_size
+        if execution["runtime"]["batch_size"] != batch_size:
+            raise ValueError("recorded runtime and queue batch sizes disagree")
+    initial_fen, seed, beta = settings["initial_fen"], settings["seed"], settings["beta"]
     traces, move_hashes = [], []
     while (ending := terminal_result(state)) is None:
         ply = len(traces)
         path = directory / f"move-{ply:04d}.json"
         move_seed = turn_seed(seed, ply, "search-ppo")
         fresh = not path.exists()
-        if not fresh:
+        if evaluator is None or not fresh:
             record = _read(path)
             trace = MoveTrace.from_dict(record)
         else:
@@ -74,13 +103,13 @@ def collect_game(directory, evaluator, checkpoint_sha256, *, seed, beta, start=N
                    final_fen=state.board.fen(), moves=[m.uci() for m in state.board.move_stack],
                    trace_batch_sha256=digest([settings, move_hashes]))
     boundary = directory / "completed.json"
-    if boundary.exists():
+    if evaluator is None or boundary.exists():
         if _read(boundary) != summary:
             raise ValueError("completed game disagrees with its move records")
     else:
         _write(boundary, summary)
     return CompletedGame(tuple(traces), ending.winner, ending.ending_reason, summary["trace_batch_sha256"],
-                         checkpoint_sha256)
+                         settings["checkpoint_sha256"], batch_size)
 
 
 @dataclass(frozen=True)
@@ -89,6 +118,7 @@ class MoveSample:
     white: bool
     advantage: float
     outcome_class: int
+    collection_batch_size: int | None = None
 
 
 def game_samples(game: CompletedGame, *, gae_lambda=0.95):
@@ -116,7 +146,8 @@ def game_samples(game: CompletedGame, *, gae_lambda=0.95):
         reward = 0 if white in following else result
         next_value, next_advantage = following.get(white, (0., 0.))
         advantage = reward + next_value - trace.root_value + gae_lambda * next_advantage
-        samples.append(MoveSample(trace, white, advantage, 1 - result))  # W/D/L classes 0/1/2.
+        # W/D/L classes 0/1/2.
+        samples.append(MoveSample(trace, white, advantage, 1 - result, game.collection_batch_size))
         following[white] = (trace.root_value, advantage)
     return tuple(reversed(samples))
 
@@ -127,11 +158,32 @@ def shuffled_order(identity, move_count, seed, pass_index, batch_size):
     return PPOOrder(identity, pass_index, order, 0, batch_size)
 
 
+@contextmanager
+def _observe_replay(model, row):
+    """Count only the search forwards, excluding outcome supervision and backward recomputation."""
+    if row is None:
+        yield
+        return
+    row["status"] = "in_progress"
+    shapes = Counter()
+
+    def observe_shape(_, args):
+        shapes[tuple(args[0].shape)] += 1
+
+    with model.register_forward_pre_hook(observe_shape):
+        try:
+            yield
+        finally:
+            row["replay_shapes"] = [dict(shape=list(s), forwards=n) for s, n in sorted(shapes.items())]
+
+
 @torch.inference_mode(False)
 @torch.enable_grad()
 def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, leaf_batch_size=1,
-                     check_behavior=False, timing=None, activation_checkpointing=True):
-    """Accumulate one move at a time at fixed weights, then take one optimizer step."""
+                     check_behavior=False, timing=None, activation_checkpointing=True, verify_moves=None):
+    """Accumulate at fixed weights. Verification records each move and stops before Adam."""
+    if verify_moves is not None and (not check_behavior or len(verify_moves) != len(samples)):
+        raise ValueError("verification requires the initial behavior check and one row per sample")
     if not samples or not isfinite(value_weight) or value_weight <= 0:
         raise ValueError("a nonempty minibatch and a positive finite outcome weight are required")
     for sample in samples:
@@ -155,12 +207,16 @@ def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, l
     try:
         for i, sample in enumerate(samples):
             trace = sample.trace
-            # At the collection weights, use the same single-position forward as the
-            # frozen evaluator and check every likelihood before the first update.
+            size = sample.collection_batch_size
+            if size is None:
+                size = 1 if check_behavior else leaf_batch_size
+            row = None if verify_moves is None else verify_moves[i]
             if timing is not None:
                 started = timestamp()
-            replay = replay_move(trace, model, leaf_batch_size=1 if check_behavior else leaf_batch_size,
-                                 activation_checkpointing=activation_checkpointing)
+            with _observe_replay(model, row):
+                replay = replay_move(trace, model, leaf_batch_size=size,
+                                     pad_leaf_batches=sample.collection_batch_size is not None,
+                                     activation_checkpointing=activation_checkpointing)
             if timing is not None:
                 timing["replay_seconds"] += timestamp() - started
             ratios = replay.ratios.detach()
@@ -174,7 +230,12 @@ def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, l
                 metrics["sum_abs_ratio_deviation"] += deviation.sum().item()
                 metrics["min_ratio"] = min(metrics["min_ratio"], ratios.min().item())
                 metrics["max_ratio"] = max(metrics["max_ratio"], ratios.max().item())
-            if check_behavior and not ratio_error <= 1e-6:
+            if row is not None:
+                row.update(expected_decisions=sum(len(t.choices) for t in trace.traversals),
+                           traversals=len(trace.traversals), root_visits_match=replay.root_visits == trace.root_visits,
+                           decisions=ratios.numel(), max_abs_ratio_error=ratio_error if isfinite(ratio_error) else None,
+                           ratio_passed=ratio_error <= RATIO_ATOL)
+            elif check_behavior and not ratio_error <= RATIO_ATOL:
                 raise ValueError("initial PPO replay disagrees with collection likelihoods")
             metrics["decisions"] += replay.ratios.numel()
             metrics["max_abs_ratio_deviation"] = max(metrics["max_abs_ratio_deviation"], ratio_error)
@@ -192,6 +253,8 @@ def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, l
                     metrics[f"{name}_value_head_grad_norm"] = sum(
                         grad.detach().norm().item() ** 2 for grad in grads if grad is not None) ** 0.5
             loss = (actor + value_weight * outcome) / count
+            if row is not None:
+                row["finite_losses"] = all(isfinite(x.item()) for x in (actor, outcome, loss))
             if not torch.isfinite(loss):
                 raise ValueError("nonfinite PPO minibatch loss")
             if timing is not None:
@@ -201,10 +264,13 @@ def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, l
                 timing["backward_seconds"] += timestamp() - started
             actor_sum += actor.item()
             outcome_sum += outcome.item()
+            if row is not None:
+                row["status"] = "checked"
         grads = [p.grad for p in model.parameters()]
         if any(g is None for g in grads) or not finite_tensors(grads):
             raise ValueError("every model parameter requires a finite PPO minibatch gradient")
-        optimizer.step()
+        if verify_moves is None:
+            optimizer.step()
     finally:
         optimizer.zero_grad(set_to_none=True)
     return dict(ppo_loss=actor_sum / count, outcome_loss=outcome_sum / count, moves=count, **metrics)
@@ -238,15 +304,17 @@ def batch_identity(games):
     return digest([[game_id, game.identity] for game_id, game in sorted(games.items())])
 
 
-def train_batch(directory, games, initial_checkpoint, source_sha256, settings, *, stop_after_updates=None):
-    """Use stable game ID order, then chronological ply, as the immutable pool index."""
+def train_batch(directory, games, initial_checkpoint, source_sha256, settings, *, stop_after_updates=None,
+                verify_first=None):
+    """Pool in game ID and ply order. With a verification dict, check only the frozen first batch."""
     if not games or not all(isinstance(key, str) and key for key in games):
         raise ValueError("a batch requires named games")
     return _train(directory, sorted(games.items()), batch_identity(games), initial_checkpoint,
-                  source_sha256, settings, stop_after_updates)
+                  source_sha256, settings, stop_after_updates, verify_first)
 
 
-def _train(directory, games, identity, initial_checkpoint, source_sha256, settings, stop_after_updates):
+def _train(directory, games, identity, initial_checkpoint, source_sha256, settings, stop_after_updates,
+           verify_first=None):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     pooled = games[0][0] is not None
@@ -290,6 +358,8 @@ def _train(directory, games, identity, initial_checkpoint, source_sha256, settin
             following = replace(order, cursor=order.cursor + len(indices))
             step = following.progress.step
             path = directory / f"update-{step:06d}.pt"
+            if verify_first is not None and path.exists():
+                raise ValueError("frozen first-minibatch verification requires a fresh run")
             if path.exists():
                 metadata = load_inference(path).provenance
                 if {k: v for k, v in metadata.items() if k != "last_update"} != run:
@@ -303,9 +373,16 @@ def _train(directory, games, identity, initial_checkpoint, source_sha256, settin
                 metrics = metadata["last_update"]
             else:
                 timing = {} if pooled else None
+                rows = None
+                if verify_first is not None:
+                    rows = [dict(pool_index=i, **targets[i]) for i in indices]
+                    verify_first["moves"] = rows
                 metrics = update_minibatch(model, optimizer, [samples[i] for i in indices],
                     clip_epsilon=settings.clip_epsilon, value_weight=settings.value_weight,
-                    leaf_batch_size=settings.leaf_batch_size, check_behavior=step == 1, timing=timing)
+                    leaf_batch_size=settings.leaf_batch_size, check_behavior=step == 1, timing=timing, verify_moves=rows)
+                if verify_first is not None:
+                    verify_first.update(ppo_loss=metrics["ppo_loss"], outcome_loss=metrics["outcome_loss"])
+                    return model, None
                 if pooled:
                     _write(directory / f'timing-{step:06d}.json', timing, replace=True)
                 save_checkpoint(path, model=model, optimizer=optimizer, weights=weights,

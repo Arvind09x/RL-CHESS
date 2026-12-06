@@ -112,3 +112,105 @@ def test_separate_profile_captures_game_and_owner(tmp_path, saved, batch_size):
     assert 0 < report["game_thread"]["thread_cpu_seconds"] <= report["wall_seconds"] + .001
     assert report["network_cuda_ms"] is None
     assert all(len(list((tmp_path / job["game_id"]).glob("move-*.json"))) == 1 for job in jobs)
+
+
+@pytest.mark.parametrize("recorded_size", [None, 16], ids=["legacy", "padded-16"])
+def test_production_replay_at_collection_shape(tmp_path, saved, monkeypatch, recorded_size):
+    from chess_rl.adapter import make_state
+    from chess_rl.search.real_evaluator import RealEvaluator
+    from chess_rl.training import search_ppo as trainer
+    from chess_rl.training.checkpoints import load_inference
+
+    job, = bench.game_list(1, fixture=True)
+    path = tmp_path / job["game_id"]
+    sha = _sha256(saved["path"])
+    checkpoint = load_inference(saved["path"])
+    if recorded_size is None:
+        trainer.collect_game(path, RealEvaluator(saved["path"]), sha, seed=job["seed"], beta=bench.BETA,
+                             start=make_state(job["initial_fen"], history_complete=False))
+    else:
+        plan = queue_plan(saved, recorded_size)
+        with collector_for(plan) as (collector, frozen):
+            collect_queued_games(tmp_path, plan, [job], collector, frozen, beta=bench.BETA)
+
+    game = trainer.load_completed_game(path, sha, checkpoint.checkpoint_id)
+    assert game.collection_batch_size == recorded_size
+    with pytest.raises(ValueError, match="checkpoint identity"):
+        trainer.load_completed_game(path, "0" * 64, checkpoint.checkpoint_id)
+    games = {job["game_id"]: game}
+    settings = trainer.TrainSettings(batch_size=1)
+    report = {}
+    original = deepcopy(checkpoint.model.state_dict())
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.optim.Adam, "step", lambda *_: pytest.fail("verification reached Adam.step"))
+        _, latest = trainer.train_batch(tmp_path / "verify", games, checkpoint, sha, settings, verify_first=report)
+    assert latest is None and not list((tmp_path / "verify").glob("update-*"))
+    assert all(torch.equal(t, original[name]) for name, t in checkpoint.model.state_dict().items())
+    row, = report["moves"]
+    assert row["ratio_passed"] and row["finite_losses"] and row["root_visits_match"]
+    assert row["decisions"] == row["expected_decisions"] >= 128 and row["traversals"] == 128
+    assert [s["shape"] for s in row["replay_shapes"]] == [[recorded_size or 1, 64, 128]]
+
+    # Also exercise two ordinary optimizer updates and observe only the replay forwards.
+    observed = []
+    replay = trainer.replay_move
+
+    def observed_replay(trace, model, **kwargs):
+        sizes = []
+        with model.register_forward_pre_hook(lambda _, args: sizes.append(len(args[0]))):
+            result = replay(trace, model, **kwargs)
+        leaves = 1 + sum(t.expanded_leaf and t.terminal_reason is None for t in trace.traversals)
+        observed.append((sizes, leaves))
+        return result
+
+    monkeypatch.setattr(trainer, "replay_move", observed_replay)
+    output = tmp_path / "train"
+    trainer.train_batch(output, games, checkpoint, sha, settings, stop_after_updates=2)
+    assert _read(output / "update-000001.json")["move_indices"] == [row["pool_index"]]
+    assert len(observed) == 2
+    for step, (sizes, leaves) in enumerate(observed):
+        if recorded_size:
+            assert sizes == [16] * ((leaves + 15) // 16)
+        else:
+            size = settings.leaf_batch_size if step else 1
+            full, partial = divmod(leaves, size)
+            assert sizes == [size] * full + ([partial] if partial else [])
+    if recorded_size:
+        assert any(leaves % 16 for _, leaves in observed)
+
+
+def test_frozen_minibatch_reports_worst_move_after_first_ratio_failure(tmp_path, saved, monkeypatch):
+    from dataclasses import replace
+    from chess_rl.training.checkpoints import load_inference
+    from chess_rl.training.search_ppo import game_samples, load_completed_game, update_minibatch
+    from scripts.verify_search_ppo_minibatch import summarize
+
+    plan = queue_plan(saved, 16)
+    job, = bench.game_list(1, fixture=True)
+    with collector_for(plan) as (collector, checkpoint):
+        collect_queued_games(tmp_path, plan, [job], collector, checkpoint, beta=bench.BETA)
+    game = load_completed_game(tmp_path / job["game_id"], plan["checkpoint"]["sha256"], checkpoint.checkpoint_id)
+    samples = []
+    rows = []
+    for ply, sample in enumerate(game_samples(game)):
+        trace = sample.trace
+        path, *remaining = trace.traversals
+        first, *deeper = path.choices
+        # An increasing discrepancy makes the worst move the last in the minibatch.
+        edited = replace(first, old_log_prob=first.old_log_prob - .01 * (ply + 1))
+        path = replace(path, choices=(edited, *deeper))
+        samples.append(replace(sample, trace=replace(trace, traversals=(path, *remaining))))
+        rows.append(dict(game_id=job["game_id"], ply=ply, pool_index=ply))
+
+    model = load_inference(saved["path"]).model
+    optimizer = torch.optim.Adam(model.parameters())
+    monkeypatch.setattr(optimizer, "step", lambda: pytest.fail("verification stepped on a ratio failure"))
+    update_minibatch(model, optimizer, samples, clip_epsilon=.2, value_weight=1., check_behavior=True,
+                     verify_moves=rows)
+    assert len(rows) >= 2
+    assert all(row["status"] == "checked" and not row["ratio_passed"] for row in rows)
+    report = dict(moves=rows)
+    assert not summarize(report)
+    assert report["worst_move"]["ply"] == len(rows) - 1
+    assert report["max_abs_ratio_error"] == pytest.approx(torch.expm1(torch.tensor(.01 * len(rows))).item(),
+                                                          abs=1e-6)

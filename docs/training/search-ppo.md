@@ -198,3 +198,23 @@ PYTHONPATH=src:. .venv/bin/python scripts/benchmark_search_ppo_collection.py \
 ```
 
 The pinned Mac CPU fixture produced 72 real moves per mode. All 144 stored root vectors matched, and both recovery probes reproduced their isolated game traces. Single-position replay checked 5,207 conditional decisions in each mode. The maximum absolute ratio error was `8.88e-16` for batch one and `1.66e-6` for batch 16. Ten of the 24 batch-16 samples exceeded the `1e-6` gate. Replaying those same 2,477 decisions with fixed 16-row forwards reduced the maximum to `8.88e-16`. The CPU smoke therefore exits with a recorded replay failure. The B200 job performs its own checks on its fresh standard-position games.
+
+## Frozen first minibatch from collection job 2441
+
+From the B200 repository root, submit the verification after pulling the trainer change.
+
+```sh
+sbatch jobs/b200/verify-search-ppo-minibatch.sbatch
+```
+
+The job reopens the 24 completed games under `runs/benchmarks/search-ppo-collection-2441/on/`, verifies the step-72 checkpoint bytes, and reconstructs each game's trace digest. The expected pooled digest comes from the ordered game IDs and trace hashes in the collection comparison. The trainer computes per-game advantages over all 3,429 moves and selects the first 16 pool indices using its default shuffle seed of 2303 and pass index zero.
+
+Games with recorded queue metadata use their collection batch size for search replay at every update, including padding the last partial group. Games without execution metadata use a single position for the initial behavior check and the configured leaf batch size afterward.
+
+The verification runs both losses and backward at the frozen weights, clears the gradients and exits before Adam steps. Read the result using the new job ID.
+
+```sh
+cat "runs/benchmarks/search-ppo-verify-2441-${job_id}/verification.json"
+```
+
+A passing report requires all 16 reconstructed root vectors, 128 traversals per move, every recorded decision, finite losses, and a maximum absolute ratio error at most `1e-6`. The report records zero-based plies and the observed shape of the search forwards. Outcome supervision has its own single-position forward. A likelihood mismatch leaves the per-move errors and worst move in the report and causes a nonzero exit.

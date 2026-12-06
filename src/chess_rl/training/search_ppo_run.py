@@ -12,7 +12,7 @@ from chess_rl.selfplay import _read, _write
 from chess_rl.selfplay_campaign import _sha256
 from chess_rl.selfplay_execution import Execution
 from .checkpoints import load_inference, restore_training
-from .search_ppo import TrainSettings, load_completed_game, train_batch
+from .search_ppo import TrainSettings, load_completed_game, move_temperature_settings, train_batch
 from .search_ppo_fast import collect_fast
 
 
@@ -36,6 +36,8 @@ def run_fast(args):
     run = dict(schema="search-ppo-rollouts-v1", settings=asdict(settings), beta=args.beta,
                games_per_rollout=args.games_per_rollout, device=args.device, initial_sha256=sha,
                retain_activations=not args.recompute, execution=fast_plan(path, sha, args.device)["execution"])
+    sample_plies = args.sample_plies
+    run.update(move_temperature_settings(sample_plies))
     manifest = root / "rollouts.json"
     if manifest.exists():
         if _read(manifest) != run:
@@ -68,7 +70,7 @@ def run_fast(args):
         fresh = not folder.exists()
         started = perf_counter()
         print(f"Rollout {index + 1}: collecting {len(jobs)} games", flush=True)
-        report = collect_fast(folder, plan, jobs, beta=args.beta)
+        report = collect_fast(folder, plan, jobs, beta=args.beta, sample_plies=sample_plies)
         collected = perf_counter()
         print(f"Rollout {index + 1}: {report['total_real_moves']} moves, starting two PPO passes", flush=True)
         games = open_games(folder, report, sha)

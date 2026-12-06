@@ -58,7 +58,7 @@ class _Slot(EncodedLeafEvaluator):
         return decode_leaf(self.output)
 
 
-def _worker(slots, directory, sha, checkpoint_id, settings, beta, stop_at):
+def _worker(slots, directory, sha, checkpoint_id, settings, beta, sample_plies, stop_at):
     configure("cpu", threads=1)
 
     def play(entry):
@@ -71,8 +71,9 @@ def _worker(slots, directory, sha, checkpoint_id, settings, beta, stop_at):
                     if stop_at == (name, ply):
                         raise InterruptedError(f"interrupted after {name} ply {ply}")
                 game = collect_game(directory / name, evaluator, sha, seed=job["seed"], beta=beta,
-                                    start=make_state(job["initial_fen"], history_complete=job["history_complete"]),
-                                    execution=settings, on_move=committed)
+                                    start=make_state(job["initial_fen"], job.get("opening", ()),
+                                                     history_complete=job["history_complete"]),
+                                    execution=settings, on_move=committed, sample_plies=sample_plies)
                 pipe.send(("game", dict(game_id=name, seed=job["seed"], plies=len(game.traces),
                                         winner=game.winner, ending=game.ending, trace_sha256=game.identity)))
                 del game
@@ -115,7 +116,7 @@ class _FrozenOwner:
         return self.output.numpy()
 
 
-def collect_fast(directory, plan, jobs, *, beta, stop_at=None):
+def collect_fast(directory, plan, jobs, *, beta, sample_plies=None, stop_at=None):
     """Spawn workers after model loading. Only the parent touches CUDA."""
     execution = Execution.from_dict(plan["execution"])
     sha, path = plan["checkpoint"]["sha256"], plan["checkpoint"]["path"]
@@ -150,7 +151,7 @@ def collect_fast(directory, plan, jobs, *, beta, stop_at=None):
                 active[parent] = _Slot(parent, storage, checkpoint.checkpoint_id)
                 group.append((child, storage, jobs[i::slots]))
             process = ctx.Process(target=_worker, args=(group, directory, sha, checkpoint.checkpoint_id,
-                                                        settings, beta, stop_at))
+                                                        settings, beta, sample_plies, stop_at))
             process.start()
             workers.append(process)
             worker_slots.append(dict(pid=process.pid, slots=len(group)))

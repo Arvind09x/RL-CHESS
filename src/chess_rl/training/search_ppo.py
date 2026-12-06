@@ -38,8 +38,17 @@ class CompletedGame:
     collection_batch_size: int | None = None
 
 
+def move_temperature_settings(sample_plies):
+    # The original manifests and game digests omit this field and sample every ply.
+    if sample_plies is None:
+        return {}
+    if type(sample_plies) is not int or sample_plies < 0:
+        raise ValueError("sample_plies must be a nonnegative integer")
+    return {"move_temperature": dict(cutoff_ply=sample_plies, before=1, from_cutoff=0)}
+
+
 def collect_game(directory, evaluator, checkpoint_sha256, *, seed, beta, start=None,
-                 execution=None, on_move=None):
+                 execution=None, on_move=None, sample_plies=None):
     """Resume at a durable move boundary. Return only after chess adjudication."""
     directory = Path(directory)
     directory.mkdir(exist_ok=True, parents=True)
@@ -49,6 +58,7 @@ def collect_game(directory, evaluator, checkpoint_sha256, *, seed, beta, start=N
                     checkpoint_id=evaluator.checkpoint.checkpoint_id, seed=seed, beta=beta,
                     traversal_budget=TRAVERSALS, initial_fen=initial_fen, history_complete=state.history_complete,
                     opening=[m.uci() for m in state.board.move_stack])
+    settings.update(move_temperature_settings(sample_plies))
     if execution is not None:
         settings["execution"] = execution
     settings_file = directory / "collection.json"
@@ -79,6 +89,7 @@ def _game_records(directory, settings, state, *, evaluator, on_move):
         if execution["runtime"]["batch_size"] != batch_size:
             raise ValueError("recorded runtime and queue batch sizes disagree")
     initial_fen, seed, beta = settings["initial_fen"], settings["seed"], settings["beta"]
+    schedule = settings.get("move_temperature")
     traces, move_hashes = [], []
     while (ending := terminal_result(state)) is None:
         ply = len(traces)
@@ -89,7 +100,11 @@ def _game_records(directory, settings, state, *, evaluator, on_move):
             record = _read(path)
             trace = MoveTrace.from_dict(record)
         else:
-            trace = record_move(state, evaluator, seed=move_seed, beta=beta)
+            temperature = 1
+            if schedule is not None:
+                before_cutoff = state.board.ply() < schedule["cutoff_ply"]
+                temperature = schedule["before"] if before_cutoff else schedule["from_cutoff"]
+            trace = record_move(state, evaluator, seed=move_seed, beta=beta, move_temperature=temperature)
             record = asdict(trace)
             _write(path, record)
         trace.validate_budget()

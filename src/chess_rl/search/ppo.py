@@ -68,8 +68,8 @@ class MoveTrace:
 
 @torch.no_grad()
 def record_move(state: ChessState, evaluator: Evaluator, *, seed: int, beta: float,
-                config: SearchConfig = SearchConfig()) -> MoveTrace:
-    """Pre-expand a fresh root, sample every edge, then draw once from root visits."""
+                config: SearchConfig = SearchConfig(), move_temperature: float = 1) -> MoveTrace:
+    """Pre-expand a fresh root, sample every edge, then select the played move from root visits."""
     if not isfinite(beta) or beta <= 0:
         raise ValueError("beta must be finite and positive")
     if type(seed) is not int or seed < 0:
@@ -101,7 +101,7 @@ def record_move(state: ChessState, evaluator: Evaluator, *, seed: int, beta: flo
         reason = resolved.result.ending_reason if isinstance(resolved.result, TerminalResult) else None
         backup(resolved)
         traversals.append(RecordedTraversal(tuple(choices), first_visit, reason))
-    move_id = select_move(root, exploration=TrainingExploration(temperature=1), rng=rng)
+    move_id = select_move(root, exploration=TrainingExploration(temperature=move_temperature), rng=rng)
     return MoveTrace(state.board.root().fen(en_passant="fen", promoted=True),
                      tuple(m.uci() for m in state.board.move_stack), state.history_complete,
                      config, beta, seed, initial.value, tuple(traversals),

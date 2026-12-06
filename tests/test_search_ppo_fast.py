@@ -108,6 +108,43 @@ def test_prepared_leaf_matches_reference(fen, moves):
     assert list(root.edges) == list(np.flatnonzero(mask))
 
 
+def test_fast_played_move_cutoff_counts_opening_and_preserves_search(tmp_path, saved):
+    from chess_rl.selfplay import _read
+
+    sha = _sha256(saved["path"])
+    plan = fast_plan(saved["path"], sha, "cpu")
+    # Start on White's 15th turn and supply that move as an opening prefix.
+    job = dict(game_id="game-001", seed=4, initial_fen="7k/8/8/8/8/8/R7/K7 w - - 96 15",
+               opening=["a2b2"], history_complete=False)
+
+    def collect(name, cutoff):
+        directory = tmp_path / name
+        report = collect_fast(directory, plan, [job], beta=.20, sample_plies=cutoff)
+        settings = _read(directory / job["game_id"] / "collection.json")
+        traces = open_games(directory, report, sha)[job["game_id"]].traces
+        return traces, settings
+
+    sampled, legacy = collect("always-sample", None)
+    scheduled, settings = collect("scheduled", 30)
+    assert "move_temperature" not in legacy
+    assert settings["move_temperature"] == dict(cutoff_ply=30, before=1, from_cutoff=0)
+    assert settings["beta"] == .20 and settings["opening"] == job["opening"]
+    black, white = scheduled[:2]
+    assert list(black.moves_uci) == job["opening"]
+    assert black == sampled[0]
+    # This seed distinguishes the visit-proportional draw from the visit leader.
+    assert black.played_move_id != np.argmax(black.root_visits)
+
+    control = sampled[1]
+    assert white.moves_uci == control.moves_uci and white.seed == control.seed
+    assert white.beta == control.beta == .20
+    assert len(white.traversals) == 128 and any(len(t.choices) > 1 for t in white.traversals)
+    assert white.traversals == control.traversals  # Every chosen edge and old log probability, in order.
+    assert white.root_visits == control.root_visits
+    assert white.played_move_id == np.argmax(white.root_visits)
+    assert white.played_move_id != control.played_move_id
+
+
 def test_fast_resume_then_train_and_continue_adam(tmp_path, saved):
     from chess_rl.selfplay_batching import collector_for
     from chess_rl.training.search_ppo_collection import collect_queued_games
@@ -164,7 +201,7 @@ def test_rollout_driver_resumes_first_step_and_freezes_latest_weights(tmp_path, 
     from chess_rl.selfplay import _read
 
     args = SimpleNamespace(directory=tmp_path, checkpoint=saved["path"], checkpoint_sha256=_sha256(saved["path"]),
-                           seed=2303, beta=.35, batch_size=16, learning_rate=1e-5, games_per_rollout=1,
+                           seed=2303, beta=.20, sample_plies=30, batch_size=16, learning_rate=1e-5, games_per_rollout=1,
                            rollouts=2, device="cpu", recompute=False)
     collect = driver.collect_fast
     def short_game(folder, plan, jobs, **kwargs):
@@ -184,6 +221,14 @@ def test_rollout_driver_resumes_first_step_and_freezes_latest_weights(tmp_path, 
             driver.run_fast(args)
     first = tmp_path / "rollout-0001/training/update-000001.pt"
     committed = _sha256(first)
+    manifest = _read(tmp_path / "rollouts.json")
+    game_settings = _read(tmp_path / "rollout-0001/game-001/collection.json")
+    assert manifest["beta"] == game_settings["beta"] == .20
+    assert manifest["move_temperature"] == game_settings["move_temperature"] == dict(
+        before=1, cutoff_ply=30, from_cutoff=0)
+    for change in (dict(beta=.35), dict(sample_plies=None), dict(sample_plies=29)):
+        with pytest.raises(ValueError, match="rollout configuration changed"):
+            driver.run_fast(SimpleNamespace(**(vars(args) | change)))
     args.rollouts = 1
     driver.run_fast(args)
     args.rollouts = 2

@@ -28,7 +28,7 @@ export PYTHONPATH="$PWD/src:$PWD"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 source_model=artifacts/p-1m/step-090000.pt
 source_digest=cf7442ee28969d7d93f5ab37a4829400f2c73efb319b6b08a1717d7adfe26dd2
-run_dir=runs/train/ppo-1-fresh
+run_dir=runs/train/ppo-1-beta020-tau30
 
 clean_completed() {
     "$PY" - "$1" "$2" "$3" "$source_digest" <<'PY'
@@ -84,7 +84,7 @@ trap report_cgroup_peak EXIT
 for ((rollout=1; rollout<=20; rollout++)); do
     "$PY" -u scripts/train_search_ppo.py --fast --device cuda:0 \
         --checkpoint "$source_model" --checkpoint-sha256 "$source_digest" \
-        --directory "$run_dir" --seed 2303 --beta 0.35 --games-per-rollout 24 \
+        --directory "$run_dir" --seed 2303 --beta 0.20 --sample-plies 30 --games-per-rollout 24 \
         --rollouts "$rollout" --replay-mode prepared
     clean_completed "$run_dir" "$rollout" prune-completed
 done

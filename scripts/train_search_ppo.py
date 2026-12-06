@@ -70,6 +70,8 @@ def main():
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=2303)
     parser.add_argument("--beta", type=float, default=0.35)
+    parser.add_argument("--sample-plies", type=int,
+                        help="in fast self-play, sample by visits for this many plies, then play the most-visited move")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--leaf-batch-size", type=int, default=8)
     parser.add_argument("--learning-rate", type=float, default=1e-5)
@@ -89,6 +91,8 @@ def main():
         parser.error("GPU training requires --fast")
     if min(args.games_per_rollout, args.rollouts) < 1:
         parser.error("rollout counts must be positive")
+    if args.sample_plies is not None and (not args.fast or args.sample_plies < 0):
+        parser.error("--sample-plies requires --fast and a nonnegative ply count")
     configure(args.device, threads=args.threads)
     args.directory.mkdir(parents=True, exist_ok=True)
     with (args.directory / "run.lock").open("a") as lock:

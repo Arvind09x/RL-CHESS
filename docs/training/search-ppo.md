@@ -7,7 +7,7 @@
 | P, initial weights for PPO-1 | `artifacts/p-1m/step-090000.pt` | `cf7442ee28969d7d93f5ab37a4829400f2c73efb319b6b08a1717d7adfe26dd2` |
 | R1-mix, frozen match opponent | `runs/train/r1-mix/update-002303.pt` | `32045b10679e0b98a5a1dbbc08d05024b695c2efc0df16d565a3df13ffc3fbf2` |
 
-The CPU milestones and B200 benchmarks below used the R1-mix pilot lineage. Their saved traces and checkpoints serve as engineering fixtures. Start PPO-1 in a fresh run directory with P's weights and a fresh PPO optimizer.
+The CPU milestones and B200 benchmarks below used the R1-mix pilot lineage. Their saved traces and checkpoints serve as engineering fixtures. The fresh launch starts from P's weights with a fresh PPO optimizer in `runs/train/ppo-1-beta020-tau30`. From the B200 repository root, submit it with `sbatch jobs/b200/ppo-fresh.sbatch`.
 
 ## Combined optimization work before PPO-1
 
@@ -37,7 +37,8 @@ Search mode and checkpoint are independent settings. This lets the original and 
 
 **PPO fine-tuning uses 100% fresh self-play and 0% Stockfish examples or labels.** Collect PPO-1's first rollout with frozen P. For each subsequent rollout, freeze the latest PPO-1 weights and use that snapshot to play both White and Black. Both colors supply training examples for one shared network. The 75% self-play / 25% Stockfish recipe belongs to the existing mixed trainer. The PPO command must run with the Stockfish executable, label files and historical replay datasets absent.
 
-- Start each move with a fresh tree. Pre-expand the root, then run exactly 128 serial traversals in training and fixed-budget evaluation. At every visited node sample a legal edge from `softmax(PUCT score / β)`. Preserve the engine's `sqrt(max(1, parent_visits))` convention, backed-up value perspective, and first-play value. Sample the played move in proportion to root visits and disable root noise.
+- Start each move with a fresh tree. Pre-expand the root, then run exactly 128 serial traversals in training and fixed-budget evaluation. At every visited node sample a legal edge from `softmax(PUCT score / β)`. Preserve the engine's `sqrt(max(1, parent_visits))` convention, backed-up value perspective, and first-play value. For fresh PPO-1 self-play, use β = 0.20 at the root and every deeper node throughout the game, with zero root noise.
+- After search, use τ = 1 to sample in proportion to root visits while fewer than 30 plies have been played, counting any opening moves. Black’s 15th move is the last sample. From White’s 16th move onward, use τ = 0 and play the most-visited move, breaking ties by lowest move ID. The fast run manifest and each game’s collection settings record β and the played-move schedule and are checked on resume.
 - Collect complete games with weights fixed. For every White and Black move, keep the board history, played move, full ordered search trace, expansion events, visit counts, old conditional log probabilities and pre-search root value. Apply the existing terminal rules. Only completed games contribute to either loss. If collection stops midgame, save the game and finish it with its original frozen snapshot. Apply the zero terminal bootstrap only when the game actually ends.
 
 ### What gets an advantage
@@ -48,7 +49,7 @@ Use the frozen pre-search value `V = P(win) − P(loss)` from the side to move. 
 
 ### PPO minibatches
 
-- Clip PPO **per sampled internal decision**. For each recorded edge, compute `r = exp(current_log_prob − old_log_prob)` and maximize `min(r × A, clip(r, 1 − ε, 1 + ε) × A)`. Every sampled edge across that real move's 128 traversals receives the same move advantage, including edges at simulated opponent nodes. For a minibatch of `B` real moves, sum the clipped terms over every sampled edge and minimize the negative sum divided by `128 × B`. The denominator stays the same for a given number of moves regardless of traversal depth. Average the root win/draw/loss cross-entropy over those same `B` moves. Use the actual move count for a smaller final minibatch. The final count-sampled move contributes no additional ratio conditional on the trace.
+- Clip PPO **per sampled internal decision**. For each recorded edge, compute `r = exp(current_log_prob − old_log_prob)` and maximize `min(r × A, clip(r, 1 − ε, 1 + ε) × A)`. Every sampled edge across that real move's 128 traversals receives the same move advantage, including edges at simulated opponent nodes. For a minibatch of `B` real moves, sum the clipped terms over every sampled edge and minimize the negative sum divided by `128 × B`. The denominator stays the same for a given number of moves regardless of traversal depth. Average the root win/draw/loss cross-entropy over those same `B` moves. Use the actual move count for a smaller final minibatch. The played move contributes no additional ratio conditional on the trace.
 - Pool the real moves from both colors and every game in the current rollout batch. Shuffle this pool for each of two passes and split it into minibatches. Keep each move's advantage, outcome target, old log probabilities and entire search trace together. Each move appears once per pass. Recompute priors, leaf values and chronological backups at current weights, then take one optimizer step per minibatch. Freeze the updated network to collect the next batch.
 
 ### Policy and value targets

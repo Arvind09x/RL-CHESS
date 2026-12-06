@@ -52,6 +52,10 @@ To inspect job 2450's recorded games against job 2447, run `sbatch jobs/b200/aud
 
 The audit writes `runs/benchmarks/search-ppo-audit-JOBID/audit.json` and prints its summary to `slurm-ppo-audit-JOBID.out`. It performs no collection or optimizer step. The original acceptance report retains its exact-digest result.
 
+Job 2455 found identical game and search structure across 998,298 decisions. The two collectors' stored probabilities exceeded the ratio tolerance at 171 decisions. Frozen replay of the fast collector's first minibatch had maximum ratio error `7.62e-7` across 4,717 decisions.
+
+Run `sbatch jobs/b200/replay-search-ppo-outliers.sbatch` to test those 171 decisions directly. At the frozen step-72 weights, this job replays every decision on each affected ply using the trainer's padded batch-16 path. It compares each reconstructed conditional probability with both collectors' saved values and prints the counts and maxima. If every decision on those plies matches the fast collector at `1e-6`, it runs the existing first-minibatch check, disposable Adam update, reload and short handoff fixture, and projects the two-pass budget using job 2450's recorded collection time. Results go to `runs/benchmarks/search-ppo-outliers-JOBID/audit.json` and `slurm-ppo-outliers-JOBID.out`. The report keeps the cross-collector comparison and the fast trainer replay results separate.
+
 ## Set the training volume
 
 For the reference lengths, each PPO pass takes 215 optimizer steps, including its smaller final minibatch. The projection charges 430 steps, using the measured batch-16 update and checkpoint-publication times. It includes collection, reopening the games and preparing the pooled training batch. It prices the two partial minibatches as full batches. One timed minibatch supplies the estimate, so game lengths and replay depths in later P rollouts will affect realized cost. The 17.15 s historical measurement used eight leaves per forward.

@@ -8,11 +8,13 @@ import torch
 
 from chess_rl.evaluation.matches import digest
 from chess_rl.runtime import configure
+from chess_rl.search.ppo import MoveTrace, replay_move
 from chess_rl.selfplay import _read
 from chess_rl.selfplay_campaign import _sha256
 from chess_rl.training.checkpoints import load_inference
 from chess_rl.training.search_ppo import RATIO_ATOL
 from scripts.benchmark_search_ppo_collection import PIN, ROOT, write_json
+from scripts.benchmark_search_ppo_fast import measure_training
 from scripts.benchmark_search_ppo_inputs import frozen_replay
 from scripts.verify_search_ppo_minibatch import BATCH_SHA256
 
@@ -40,7 +42,11 @@ def compare_move(old, new, stats, ply):
             if actual != expected:
                 stats["changed_log_probs"] += 1
                 error = abs(math.expm1(actual - expected))
-                stats["ratios_outside_tolerance"] += int(error > RATIO_ATOL)
+                if error > RATIO_ATOL:
+                    stats["ratios_outside_tolerance"] += 1
+                    plies = stats.setdefault("outlier_plies", [])
+                    if not plies or plies[-1] != ply:
+                        plies.append(ply)
                 if error > stats["max_ratio_error"]:
                     stats.update(max_ratio_error=error, worst=dict(ply=ply, traversal=i, choice=j,
                                  reference_log_prob=expected, fast_log_prob=actual))
@@ -80,7 +86,54 @@ def compare_game(reference, fast, expected, actual):
     return stats
 
 
-def audit(source, output, cpu_fixture=False):
+def replay_affected_moves(reference, fast, rows, model):
+    """Run the trainer's ordered batch-16 replay once per affected move, with both old policies."""
+    result = dict(moves=0, decisions=0, outliers_checked=0, fast_outside=0, reference_outside=0,
+                  outliers_fast_outside=0, outliers_reference_outside=0,
+                  max_fast_ratio_error=0., max_reference_ratio_error=0.)
+    details = []
+    for row in rows:
+        for ply in row.get("outlier_plies", []):
+            relative = Path(row["game_id"]) / f"move-{ply:04d}.json"
+            trace = MoveTrace.from_dict(_read(fast / relative))
+            ref_trace = MoveTrace.from_dict(_read(reference / relative))
+            ref_trace.validate_budget()
+            # Both journals have the identical forced path. Old probabilities only
+            # enter replay_move when it constructs ratios after the final backup.
+            replay = replay_move(trace, model, leaf_batch_size=16, pad_leaf_batches=True,
+                                 activation_checkpointing=False)
+            current = replay.log_probs.detach().cpu().tolist()
+            fast_errors = (replay.ratios.detach() - 1).abs().cpu().tolist()
+            del replay  # Release this move's retained activation graph before the next forward.
+            locations = ((i, j, a, b) for i, (old, new) in enumerate(
+                zip(ref_trace.traversals, trace.traversals, strict=True))
+                for j, (a, b) in enumerate(zip(old.choices, new.choices, strict=True)))
+            result["moves"] += 1
+            for (i, j, a, b), logp, fast_error in zip(locations, current, fast_errors, strict=True):
+                if a.move_id != b.move_id or not math.isfinite(logp) or not math.isfinite(fast_error):
+                    raise ValueError(f"invalid paired replay at {relative}, traversal {i}, choice {j}")
+                ref_error = abs(math.expm1(logp - a.old_log_prob))
+                result["decisions"] += 1
+                result["fast_outside"] += int(fast_error > RATIO_ATOL)
+                result["reference_outside"] += int(ref_error > RATIO_ATOL)
+                result["max_reference_ratio_error"] = max(result["max_reference_ratio_error"], ref_error)
+                if fast_error > result["max_fast_ratio_error"]:
+                    result.update(max_fast_ratio_error=fast_error, worst_fast=dict(
+                        game_id=row["game_id"], ply=ply, traversal=i, choice=j, move_id=b.move_id,
+                        reference_log_prob=a.old_log_prob, fast_log_prob=b.old_log_prob, replay_log_prob=logp))
+                if abs(math.expm1(b.old_log_prob - a.old_log_prob)) > RATIO_ATOL:
+                    result["outliers_checked"] += 1
+                    result["outliers_fast_outside"] += int(fast_error > RATIO_ATOL)
+                    result["outliers_reference_outside"] += int(ref_error > RATIO_ATOL)
+                    details.append(dict(game_id=row["game_id"], ply=ply, traversal=i, choice=j,
+                                        reference_log_prob=a.old_log_prob, fast_log_prob=b.old_log_prob,
+                                        replay_log_prob=logp, reference_error=ref_error, fast_error=fast_error))
+    if result["outliers_checked"] != sum(row["ratios_outside_tolerance"] for row in rows):
+        raise ValueError("paired replay missed recorded outliers")
+    return result, details
+
+
+def audit(source, output, cpu_fixture=False, check_outliers=False):
     device = "cpu" if cpu_fixture else "cuda:0"
     configure(device, threads=1)
     output.mkdir(parents=True, exist_ok=False)
@@ -117,12 +170,31 @@ def audit(source, output, cpu_fixture=False):
         for key in ("decisions_compared", "changed_log_probs", "ratios_outside_tolerance", "moves_with_other_differences"):
             summary[key] = sum(r[key] for r in rows)
         report["summary"] = summary
+        report["collector_comparison_passed"] = (
+            summary["moves_with_other_differences"] == 0 and summary["changed_outcomes_or_move_lists"] == 0
+            and summary["ratios_outside_tolerance"] == 0)
         print(json.dumps(summary, indent=2), flush=True)
         if summary["moves_with_other_differences"] or summary["changed_outcomes_or_move_lists"]:
             first = next(r for r in rows if r["moves_with_other_differences"] or not r["same_completed_game"])
             print(json.dumps(first, indent=2), flush=True)
             raise ValueError("non-log-probability differences; see per-game diagnostics")
         checkpoint = load_inference(path, device=device)
+        if check_outliers:
+            result, details = replay_affected_moves(ref / "on", source / "games", rows, checkpoint.model)
+            del checkpoint
+            report.update(affected_move_replay=result, outlier_details=details)
+            print(json.dumps(result, indent=2), flush=True)
+            if result["fast_outside"]:
+                print("Fast behavior replay exceeded tolerance. Skipping disposable update.", flush=True)
+                return False
+            # This diagnostic measures trainability of the saved fast games. The
+            # independent collector-comparison result above retains its original tolerance.
+            measure_training(output, source / "games", original["collection"], path, sha, device, report)
+            report["diagnostic_passed"] = True
+            print(json.dumps(dict(diagnostic_passed=True, collector_comparison_passed=report["collector_comparison_passed"],
+                                  replay_decisions=report["frozen_replay"]["decisions"],
+                                  budget=report.get("budget")), indent=2), flush=True)
+            return True
         verify = frozen_replay(output / "verify", source / "games", actual, checkpoint, sha, retain=True)
         report["frozen_replay"] = verify
         report["diagnostic_passed"] = (verify["passed"] and (cpu_fixture or verify["decisions"] == 4717)
@@ -143,5 +215,7 @@ if __name__ == "__main__":
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cpu-fixture", action="store_true")
+    parser.add_argument("--check-outliers", action="store_true",
+                        help="replay all affected plies; if fast behavior matches, measure the disposable update")
     args = parser.parse_args()
-    raise SystemExit(0 if audit(args.source, args.output, args.cpu_fixture) else 1)
+    raise SystemExit(0 if audit(args.source, args.output, args.cpu_fixture, args.check_outliers) else 1)

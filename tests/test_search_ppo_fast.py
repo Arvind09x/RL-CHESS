@@ -35,6 +35,7 @@ def test_promotion_gate_recollects_the_move_and_checks_the_trainer(tmp_path, sav
     from chess_rl.search.ppo import record_move
     from chess_rl.search.real_evaluator import RealEvaluator
     from chess_rl.selfplay import _write
+    from scripts.audit_search_ppo_traces import replay_affected_moves
     from scripts.check_search_ppo_promotions import check_move, check_saved
 
     path = saved["path"]
@@ -48,23 +49,26 @@ def test_promotion_gate_recollects_the_move_and_checks_the_trainer(tmp_path, sav
     _write(folder / "move-0000.json", asdict(trace))
     i, j, promo = next((i, j, c) for i, t in enumerate(trace.traversals)
                        for j, c in enumerate(t.choices) if c.move_id >= 4096)
-    loc = dict(game_id=folder.name, ply=0, traversal=i, choice=j, move_id=promo.move_id,
-               reference_log_prob=promo.old_log_prob, fast_log_prob=promo.old_log_prob - 4e-6)
+    traversal = trace.traversals[i]
+    choices = list(traversal.choices)
+    choices[j] = replace(promo, old_log_prob=promo.old_log_prob - 4e-6)
+    traversals = list(trace.traversals)
+    traversals[i] = replace(traversal, choices=tuple(choices))
+    fast_trace = replace(trace, traversals=tuple(traversals))
+    fast = tmp_path / "fast" / folder.name
+    fast.mkdir(parents=True)
+    _write(fast / "move-0000.json", asdict(fast_trace))
+    rows = [dict(game_id=folder.name, outlier_plies=[0], ratios_outside_tolerance=1)]
+    summary, details = replay_affected_moves(tmp_path, fast.parent, rows, reference.checkpoint.model)
     decisions = sum(len(t.choices) for t in trace.traversals)
-    audit = dict(outlier_details=[loc], affected_move_replay=dict(
-        worst_fast=loc, decisions=decisions, moves=1, outliers_checked=1))
+    audit = dict(outlier_details=details, affected_move_replay=summary)
     report = dict(plies=[])
     check_saved(audit, tmp_path, path, sha, "cpu", report)
     assert report["passed"] and report["flagged_checked"] == 1
     assert report["decisions_checked"] == decisions
     assert report["promotion"]["corrected_log_prob"] == pytest.approx(promo.old_log_prob, abs=1e-6)
 
-    traversal = trace.traversals[i]
-    choices = list(traversal.choices)
-    choices[j] = replace(promo, old_log_prob=loc["fast_log_prob"])
-    traversals = list(trace.traversals)
-    traversals[i] = replace(traversal, choices=tuple(choices))
-    bad = check_move(trace, replace(trace, traversals=tuple(traversals)), reference.checkpoint.model)
+    bad = check_move(trace, fast_trace, reference.checkpoint.model)
     assert not bad["passed"] and bad["ratios_outside_tolerance"] == 1 and bad["max_replay_error"] > 1e-6
 
 

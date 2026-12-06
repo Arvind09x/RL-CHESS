@@ -70,6 +70,8 @@ Use `budget.estimated_cycle_seconds` for one 24-game collection and both trainin
 
 ## Launch PPO-1
 
+To run just the saved-position check, submit `sbatch jobs/b200/first-search-ppo.sbatch --check-only` from the updated cluster checkout. This mode exits after writing the check report.
+
 From the staged cluster repository, submit the saved-position check and the first production rollout together.
 
 ```sh

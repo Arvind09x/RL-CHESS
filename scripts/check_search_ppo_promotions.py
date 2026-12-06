@@ -55,9 +55,9 @@ def check_move(expected, actual, trainer):
     return stats
 
 
-def choice_at(trace, location):
+def choice_at(trace, location, expected_move_id):
     choice = trace.traversals[location["traversal"]].choices[location["choice"]]
-    if choice.move_id != location["move_id"]:
+    if expected_move_id is not None and choice.move_id != expected_move_id:
         raise ValueError(f"unexpected move at {location}")
     return choice.old_log_prob
 
@@ -77,7 +77,8 @@ def check_saved(audit, reference, path, sha, device, report):
             raise ValueError(f"{name} was collected with a different checkpoint")
         trace = MoveTrace.from_dict(_read(folder / f"move-{ply:04d}.json"))
         for row in cases[name, ply]:
-            if choice_at(trace, row) != row["reference_log_prob"]:
+            # Job 2457 identifies detail rows by traversal and choice within this saved ply.
+            if choice_at(trace, row, row.get("move_id")) != row["reference_log_prob"]:
                 raise ValueError(f"{name} ply {ply} differs from the audited reference")
             checked.add((name, ply, row["traversal"], row["choice"]))
         is_worst = (name, ply) == worst_key
@@ -91,7 +92,8 @@ def check_saved(audit, reference, path, sha, device, report):
                 projection.requires_grad_(True)
         actual = record_saved_move(owner, trace)
         if is_worst:
-            old, new = choice_at(control, worst), choice_at(actual, worst)
+            old = choice_at(control, worst, worst["move_id"])
+            new = choice_at(actual, worst, worst["move_id"])
             report["promotion"] = dict(**worst, control_log_prob=old, corrected_log_prob=new,
                                        control_reproduces_old=abs(math.expm1(old - worst["fast_log_prob"])) <= RATIO_ATOL)
             print(json.dumps(report["promotion"]), flush=True)

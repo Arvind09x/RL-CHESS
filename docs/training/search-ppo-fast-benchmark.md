@@ -70,7 +70,7 @@ Use `budget.estimated_cycle_seconds` for one 24-game collection and both trainin
 
 ## Launch PPO-1
 
-To run just the saved-position check, submit `sbatch jobs/b200/first-search-ppo.sbatch --check-only` from the updated cluster checkout. This mode exits after writing the check report.
+To run just the saved-position check, submit `sbatch jobs/b200/check-search-ppo.sbatch` from the updated cluster checkout. This job exits after writing the check report. Its log is `slurm-ppo-check-JOBID.out`.
 
 From the staged cluster repository, submit the saved-position check and the first production rollout together.
 
@@ -78,7 +78,7 @@ From the staged cluster repository, submit the saved-position check and the firs
 git pull --ff-only origin main && sbatch jobs/b200/first-search-ppo.sbatch
 ```
 
-The check reads job 2457's `audit.json` and the saved reference journals from job 2447. It rebuilds the worst promotion with both settings of the promotion projection's parameter flag and records both log probabilities. It repeats the original searches on all 72 affected plies using the current inference owner, checks the sampled paths against the reference and checks the new probabilities with the frozen trainer at `1e-6`. The job saves its report in `runs/benchmarks/search-ppo-promotion-JOBID/check.json` and starts training only if the check passes.
+The check reads job 2457's `audit.json` and the saved reference journals from job 2447. It rebuilds the worst promotion with both settings of the promotion projection's parameter flag and records both log probabilities. It repeats the original searches on all 72 affected plies using the current inference owner, checks the sampled paths against the reference and checks the new probabilities with the frozen trainer at `1e-6`. Both jobs save the report in `runs/benchmarks/search-ppo-promotion-JOBID/check.json`. The combined job starts training only if the check passes.
 
 Training uses `runs/train/ppo-1`, checks P at `artifacts/p-1m/step-090000.pt`, and initializes fresh Adam state for rollout 1. It collects 24 games and trains two passes. `slurm-ppo-first-JOBID.out` reports progress. On completion `runs/train/ppo-1/rollout-0001/trained.json` records the checkpoint and the measured collection, training and total seconds. On resubmission the trainer resumes from its journals, labels timing for a partial rollout, and skips a completed rollout. Later rollouts freeze the latest PPO-1 weights and continue Adam. R1-mix is the frozen match opponent.
 

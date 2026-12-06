@@ -218,3 +218,23 @@ cat "runs/benchmarks/search-ppo-verify-2441-${job_id}/verification.json"
 ```
 
 A passing report requires all 16 reconstructed root vectors, 128 traversals per move, every recorded decision, finite losses, and a maximum absolute ratio error at most `1e-6`. The report records zero-based plies and the observed shape of the search forwards. Outcome supervision has its own single-position forward. A likelihood mismatch leaves the per-move errors and worst move in the report and causes a nonzero exit.
+
+## Batch-16 input preparation and collection throughput
+
+After the job 2445 frozen-minibatch check, run the input benchmark from the B200 checkout.
+
+```sh
+git pull --ff-only origin main && sbatch jobs/b200/benchmark-search-ppo-inputs.sbatch
+```
+
+Each batch-16 self-play evaluator owns reusable host and model-device feature and mask buffers. It encodes the standard-start padding board once, writes the real positions into the leading rows, and restores the padding suffix on every fill. The trainer retains its differentiable replay inputs through backward.
+
+The job checks the step-72 weights and job 2441 comparison, then compares all feature and mask bytes on the B200 at fills of 1, 8 and 16. The positions come from 16 retained prefixes of job 2441's first game. Per-fill medians cover encoding, batch assembly and device transfer, using 15 alternating measurements per implementation. They exclude model inference.
+
+The full-game run uses the original 24 standard starts, seeds, queue settings and 128 traversals. The comparison reports its move count, elapsed time, and moves/s against job 2441's 1.501143 moves/s. A separate one-ply cohort repeats the original owner-thread profile, which measured 0.80235 seconds of input preparation over 32 forwards after skipping eight. These timings stay outside the full-game throughput interval. The trainer replays the new collection's first shuffled minibatch at the frozen weights and applies the original `1e-6` gate before any optimizer step.
+
+Read the result with the new Slurm job ID.
+
+```sh
+cat "runs/benchmarks/search-ppo-inputs-${job_id}/comparison.json"
+```

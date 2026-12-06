@@ -56,13 +56,15 @@ def collector_for(plan, *, warmup_forwards=0, wrap_reference=None):
     execution = Execution.from_dict(plan["execution"])
     key = plan["checkpoint"]["sha256"]
     loaded = {}
+    buffered = execution.batch_size == 16
 
     def factory():
         from chess_rl.selfplay_campaign import _sha256
         path = plan["checkpoint"]["path"]
         if _sha256(path) != key:
             raise ValueError("checkpoint bytes changed before loading")
-        reference = RealEvaluator(path, device=plan["device"])
+        reference = RealEvaluator(path, device=plan["device"],
+                                  fixed_batch_size=execution.batch_size if buffered else None)
         if _sha256(path) != key:
             raise ValueError("checkpoint bytes changed during loading")
         if warmup_forwards:
@@ -76,7 +78,7 @@ def collector_for(plan, *, warmup_forwards=0, wrap_reference=None):
     with EvaluationCollector({key: factory}, batch_size=execution.batch_size,
                              games=execution.games_per_worker, max_wait_ms=execution.max_wait_ms,
                              timeout_seconds=execution.timeout_seconds,
-                             flush_policy=execution.flush_policy) as collector:
+                             flush_policy=execution.flush_policy, evaluator_pads_inputs=buffered) as collector:
         collector.wait_ready()
         yield collector, loaded["checkpoint"]
 

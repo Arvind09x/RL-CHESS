@@ -183,7 +183,7 @@ def recovery_probe(directory, plan):
                 committed_move_preserved=preserved, matches_isolated_game=matched)
 
 
-def measure(directory, plan, jobs):
+def measure(directory, plan, jobs, *, audit_replay=True):
     directory.mkdir()
     with collector_for(plan, warmup_forwards=2) as (collector, checkpoint):
         cuda = plan["device"] == "cuda:0"
@@ -207,7 +207,8 @@ def measure(directory, plan, jobs):
                       peak_allocated_gpu_bytes=peak)
         print(f"{directory.name}: {report['total_real_moves']} moves in {report['wall_seconds']:.2f}s",
               flush=True)
-        report["replay"] = audit(directory, games, checkpoint.model, plan["execution"]["batch_size"])
+        if audit_replay:
+            report["replay"] = audit(directory, games, checkpoint.model, plan["execution"]["batch_size"])
     return report
 
 

@@ -72,7 +72,7 @@ class EvaluationCollector:
     the daemon owner cannot publish late results. Discard that worker process.
     """
     def __init__(self, factories, *, batch_size, games, max_wait_ms=20.0, timeout_seconds=120.0,
-                 flush_policy="all-waiting-or-deadline-v1"):
+                 flush_policy="all-waiting-or-deadline-v1", evaluator_pads_inputs=False):
         if not factories or any(not callable(f) for f in factories.values()):
             raise ValueError("checkpoint factories required")
         if any(not isinstance(k, str) or len(k) != 64 or any(c not in '0123456789abcdef' for c in k)
@@ -87,6 +87,7 @@ class EvaluationCollector:
             raise ValueError("unsupported flush policy")
         self.flush_policy = flush_policy
         self.factories = dict(factories)
+        self.evaluator_pads_inputs = evaluator_pads_inputs
         self.batch_size, self.capacity = batch_size, games
         self.max_wait, self.timeout = max_wait_ms / 1000, timeout_seconds
         self._condition = threading.Condition()
@@ -183,7 +184,9 @@ class EvaluationCollector:
 
     def _collect(self):
         try:
-            evaluators = {k: FixedBatchEvaluator(f(), self.batch_size) for k, f in self.factories.items()}
+            evaluators = {k: factory() for k, factory in self.factories.items()}
+            if not self.evaluator_pads_inputs:
+                evaluators = {k: FixedBatchEvaluator(ref, self.batch_size) for k, ref in evaluators.items()}
             self._startup.set()
             while True:
                 with self._condition:

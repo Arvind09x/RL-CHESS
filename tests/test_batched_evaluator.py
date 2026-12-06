@@ -325,3 +325,59 @@ def test_deadline_and_unregister_both_release_a_partial_checkpoint_batch():
                 context.__exit__(None,None,None)
                 f.result(timeout=2)
             assert collector.metrics['flush_counts']['all_waiting'] == 1
+
+
+def test_batch16_buffers_reuse_storage_encode_only_real_rows_and_match_reference(monkeypatch):
+    from chess_rl.search import real_evaluator as impl
+
+    positions = (nonterminal_cases() * 2)[:16]
+    pad = make_state()
+    parameter = torch.empty((), dtype=torch.float32)
+    expected = {fill: impl.network_inputs(parameter, positions[:fill] + [pad] * (16 - fill))
+                for fill in (1, 8, 16)}
+    encoded, masked = [], []
+    encode, mask = impl.encode_position, impl.legal_mask
+
+    def record_encode(state):
+        encoded.append(state)
+        return encode(state)
+
+    def record_mask(state):
+        masked.append(state)
+        return mask(state)
+
+    monkeypatch.setattr(impl, "encode_position", record_encode)
+    monkeypatch.setattr(impl, "legal_mask", record_mask)
+    buffers = impl.FixedInputBuffers(parameter, 16)
+    assert len(encoded) == len(masked) == 1
+    pointers = (buffers.features.data_ptr(), buffers.masks.data_ptr())
+    for fill in (16, 1, 8, 16, 8, 1):
+        encoded.clear()
+        masked.clear()
+        features, masks = buffers.prepare(positions[:fill])
+        assert (features.data_ptr(), masks.data_ptr()) == pointers
+        assert encoded == masked == positions[:fill]
+        a, b = expected[fill]
+        assert features.dtype == a.dtype and masks.dtype == b.dtype
+        assert torch.equal(a, features) and torch.equal(b, masks)
+
+
+def test_buffered_evaluator_batch16_routes_terminals_and_owns_results(saved):
+    reference = FixedBatchEvaluator(RealEvaluator(saved["path"]), 16)
+    buffered = RealEvaluator(saved["path"], fixed_batch_size=16)
+    positions = (nonterminal_cases() * 2)[:16]
+    terminal = terminal_cases()[0][0]
+    observed = []
+    model = buffered.checkpoint.model
+    with model.register_forward_pre_hook(lambda _, args: observed.append(tuple(args[0].shape))):
+        assert isinstance(buffered([terminal])[0], TerminalResult)
+        for fill in (16, 1, 8):
+            inputs = [terminal, *positions[:fill], terminal]
+            new = buffered(inputs)
+            old = reference(inputs)
+            assert isinstance(new[0], TerminalResult) and isinstance(new[-1], TerminalResult)
+            assert all(identical(a, b) for a, b in zip(new[1:-1], old[1:-1], strict=True))
+            if fill == 16:
+                held, snapshot = new[5], old[5]
+    assert identical(held, snapshot)
+    assert observed == [(16, 64, 128)] * 3

@@ -19,6 +19,10 @@ _MOVE_IDS = {entry: index for index, entry in enumerate(MOVE_VOCABULARY)}
 
 def move_to_id(state: ChessState, move: chess.Move) -> int:
     require_legal_move(state.board, move)
+    return _legal_move_id(state, move)
+
+
+def _legal_move_id(state, move):
     origin = transform_square(move.from_square, state.board.turn)
     destination = transform_square(move.to_square, state.board.turn)
     try:

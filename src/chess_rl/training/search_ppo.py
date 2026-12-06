@@ -23,6 +23,10 @@ from .trainer import LossWeights, finite_tensors
 RATIO_ATOL = 1e-6
 
 
+class _ReplayOutOfMemory(RuntimeError):
+    """Retryable before Adam has touched parameters or moments."""
+
+
 @dataclass(frozen=True)
 class CompletedGame:
     traces: tuple[MoveTrace, ...]
@@ -190,20 +194,32 @@ def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, l
         sample.trace.validate_budget()
     model.eval()
     optimizer.zero_grad(set_to_none=True)
-    actor_sum = outcome_sum = 0.
+    diagnostics = []
     count = len(samples)
     metrics = dict(decisions=0, max_abs_ratio_deviation=0.)
     if timing is not None:
         device = next(model.parameters()).device
 
+        events = []
+
         def timestamp():
             if device.type == "cuda":
-                torch.cuda.synchronize(device)
+                event = torch.cuda.Event(enable_timing=True)
+                event.record()
+                return event
             return perf_counter()
+
+        def finish_interval(name, started):
+            end = timestamp()
+            if device.type == "cuda":
+                events.append((name, started, end))
+            else:
+                timing[name] += end - started
 
         timing.update(replay_seconds=0., backward_seconds=0.)
         metrics.update(sum_abs_ratio_deviation=0., ratios_outside=0, terms_changed=0,
                        min_ratio=1e300, max_ratio=0.)
+    stepping = False
     try:
         for i, sample in enumerate(samples):
             trace = sample.trace
@@ -218,27 +234,14 @@ def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, l
                                      pad_leaf_batches=sample.collection_batch_size is not None,
                                      activation_checkpointing=activation_checkpointing)
             if timing is not None:
-                timing["replay_seconds"] += timestamp() - started
+                finish_interval("replay_seconds", started)
             ratios = replay.ratios.detach()
             deviation = (ratios - 1).abs()
-            ratio_error = deviation.max().item()
-            if timing is not None:
-                low, high = ratios < 1 - clip_epsilon, ratios > 1 + clip_epsilon
-                metrics["ratios_outside"] += (low | high).sum().item()
-                metrics["terms_changed"] += ((low & (sample.advantage < 0)) |
-                                             (high & (sample.advantage > 0))).sum().item()
-                metrics["sum_abs_ratio_deviation"] += deviation.sum().item()
-                metrics["min_ratio"] = min(metrics["min_ratio"], ratios.min().item())
-                metrics["max_ratio"] = max(metrics["max_ratio"], ratios.max().item())
             if row is not None:
                 row.update(expected_decisions=sum(len(t.choices) for t in trace.traversals),
                            traversals=len(trace.traversals), root_visits_match=replay.root_visits == trace.root_visits,
-                           decisions=ratios.numel(), max_abs_ratio_error=ratio_error if isfinite(ratio_error) else None,
-                           ratio_passed=ratio_error <= RATIO_ATOL)
-            elif check_behavior and not ratio_error <= RATIO_ATOL:
-                raise ValueError("initial PPO replay disagrees with collection likelihoods")
-            metrics["decisions"] += replay.ratios.numel()
-            metrics["max_abs_ratio_deviation"] = max(metrics["max_abs_ratio_deviation"], ratio_error)
+                           decisions=ratios.numel())
+            metrics["decisions"] += ratios.numel()
             actor = replay.ppo_loss(sample.advantage, clip_epsilon=clip_epsilon)
             state = make_state(trace.initial_fen, trace.moves_uci, history_complete=trace.history_complete)
             features = torch.from_numpy(encode_position(state).features[None]).to(next(model.parameters()))
@@ -253,24 +256,50 @@ def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, l
                     metrics[f"{name}_value_head_grad_norm"] = sum(
                         grad.detach().norm().item() ** 2 for grad in grads if grad is not None) ** 0.5
             loss = (actor + value_weight * outcome) / count
-            if row is not None:
-                row["finite_losses"] = all(isfinite(x.item()) for x in (actor, outcome, loss))
-            if not torch.isfinite(loss):
-                raise ValueError("nonfinite PPO minibatch loss")
+            values = [actor.detach(), outcome.detach(), deviation.max(), torch.isfinite(loss)]
+            if timing is not None:
+                low, high = ratios < 1 - clip_epsilon, ratios > 1 + clip_epsilon
+                changed = (low & (sample.advantage < 0)) | (high & (sample.advantage > 0))
+                values.extend([deviation.sum(), (low | high).sum(), changed.sum(), ratios.min(), ratios.max()])
+            diagnostics.append(torch.stack(values))
             if timing is not None:
                 started = timestamp()
             loss.backward()
             if timing is not None:
-                timing["backward_seconds"] += timestamp() - started
-            actor_sum += actor.item()
-            outcome_sum += outcome.item()
-            if row is not None:
-                row["status"] = "checked"
+                finish_interval("backward_seconds", started)
+        actor_sum = outcome_sum = 0.
+        for i, (actor, outcome, error, finite, *extra) in enumerate(torch.stack(diagnostics).tolist()):
+            actor_sum += actor
+            outcome_sum += outcome
+            if not finite or not isfinite(error):
+                raise ValueError("nonfinite PPO minibatch loss or ratio")
+            metrics["max_abs_ratio_deviation"] = max(metrics["max_abs_ratio_deviation"], error)
+            if verify_moves is not None:
+                verify_moves[i].update(max_abs_ratio_error=error, ratio_passed=error <= RATIO_ATOL,
+                                       finite_losses=True, status="checked")
+            elif check_behavior and error > RATIO_ATOL:
+                raise ValueError("initial PPO replay disagrees with collection likelihoods")
+            if extra:
+                total, outside, changed, low, high = extra
+                metrics["sum_abs_ratio_deviation"] += total
+                metrics["ratios_outside"] += int(outside)
+                metrics["terms_changed"] += int(changed)
+                metrics["min_ratio"] = min(metrics["min_ratio"], low)
+                metrics["max_ratio"] = max(metrics["max_ratio"], high)
         grads = [p.grad for p in model.parameters()]
         if any(g is None for g in grads) or not finite_tensors(grads):
             raise ValueError("every model parameter requires a finite PPO minibatch gradient")
+        if timing is not None and events:
+            # The finite-gradient check above has completed all queued backwards.
+            for name, start, end in events:
+                timing[name] += start.elapsed_time(end) / 1000
         if verify_moves is None:
+            stepping = True
             optimizer.step()
+    except torch.cuda.OutOfMemoryError as exc:
+        if stepping or activation_checkpointing:
+            raise
+        raise _ReplayOutOfMemory from exc
     finally:
         optimizer.zero_grad(set_to_none=True)
     return dict(ppo_loss=actor_sum / count, outcome_loss=outcome_sum / count, moves=count, **metrics)
@@ -305,16 +334,16 @@ def batch_identity(games):
 
 
 def train_batch(directory, games, initial_checkpoint, source_sha256, settings, *, stop_after_updates=None,
-                verify_first=None):
+                verify_first=None, previous_update=None, retain=False):
     """Pool in game ID and ply order. With a verification dict, check only the frozen first batch."""
     if not games or not all(isinstance(key, str) and key for key in games):
         raise ValueError("a batch requires named games")
     return _train(directory, sorted(games.items()), batch_identity(games), initial_checkpoint,
-                  source_sha256, settings, stop_after_updates, verify_first)
+                  source_sha256, settings, stop_after_updates, verify_first, previous_update, retain)
 
 
 def _train(directory, games, identity, initial_checkpoint, source_sha256, settings, stop_after_updates,
-           verify_first=None):
+           verify_first=None, previous_update=None, retain=False):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     pooled = games[0][0] is not None
@@ -339,6 +368,14 @@ def _train(directory, games, identity, initial_checkpoint, source_sha256, settin
     else:
         game = games[0][1]
         run.update(schema="search-ppo-update-v1", winner=game.winner, ending=game.ending)
+    offset = 0
+    if previous_update is not None:
+        if previous_update.checkpoint_id != initial_checkpoint.checkpoint_id:
+            raise ValueError("optimizer continuation differs from collection checkpoint")
+        offset = previous_update.progress.step
+        run["prior_optimizer_steps"] = offset
+    if retain:
+        run["retain_activations"] = True
     for name, value in (("training.json", run), ("targets.json", targets)):
         path = directory / name
         if path.exists():
@@ -348,8 +385,11 @@ def _train(directory, games, identity, initial_checkpoint, source_sha256, settin
             _write(path, value)
 
     weights = LossWeights(1., settings.value_weight)
-    model = initial_checkpoint.model
-    optimizer = torch.optim.Adam(model.parameters(), lr=settings.learning_rate, foreach=False, fused=False)
+    if previous_update is None:
+        model = initial_checkpoint.model
+        optimizer = torch.optim.Adam(model.parameters(), lr=settings.learning_rate, foreach=False, fused=False)
+    else:
+        model, optimizer = previous_update.model, previous_update.optimizer
     latest = None
     for pass_index in range(2):
         order = shuffled_order(identity, len(samples), settings.shuffle_seed, pass_index, settings.batch_size)
@@ -377,17 +417,39 @@ def _train(directory, games, identity, initial_checkpoint, source_sha256, settin
                 if verify_first is not None:
                     rows = [dict(pool_index=i, **targets[i]) for i in indices]
                     verify_first["moves"] = rows
-                metrics = update_minibatch(model, optimizer, [samples[i] for i in indices],
-                    clip_epsilon=settings.clip_epsilon, value_weight=settings.value_weight,
-                    leaf_batch_size=settings.leaf_batch_size, check_behavior=step == 1, timing=timing, verify_moves=rows)
+                started = perf_counter()
+                minibatch = [samples[i] for i in indices]
+                options = dict(clip_epsilon=settings.clip_epsilon, value_weight=settings.value_weight,
+                               leaf_batch_size=settings.leaf_batch_size, check_behavior=step == 1,
+                               timing=timing, verify_moves=rows)
+                try:
+                    metrics = update_minibatch(model, optimizer, minibatch, **options,
+                                               activation_checkpointing=not retain)
+                except _ReplayOutOfMemory:
+                    # Leave the exception scope before retrying so its traceback releases the graph.
+                    metrics = None
+                if metrics is None:
+                    torch.cuda.empty_cache()
+                    metrics = update_minibatch(model, optimizer, minibatch, **options, activation_checkpointing=True)
+                    if timing is not None:
+                        timing["recomputed_after_oom"] = True
+                if timing is not None:
+                    if next(model.parameters()).is_cuda:
+                        torch.cuda.synchronize()
+                    timing["minibatch_seconds"] = perf_counter() - started
                 if verify_first is not None:
                     verify_first.update(ppo_loss=metrics["ppo_loss"], outcome_loss=metrics["outcome_loss"])
                     return model, None
                 if pooled:
                     _write(directory / f'timing-{step:06d}.json', timing, replace=True)
+                started = perf_counter()
                 save_checkpoint(path, model=model, optimizer=optimizer, weights=weights,
                     checkpoint_id=f"search-ppo-{identity[:12]}-update-{step:06d}",
-                    progress=following.progress, ppo_order=following, provenance=run | {"last_update": metrics})
+                    progress=replace(following.progress, step=step + offset), ppo_order=following,
+                    provenance=run | {"last_update": metrics})
+                if pooled:
+                    timing["checkpoint_seconds"] = perf_counter() - started
+                    _write(directory / f'timing-{step:06d}.json', timing, replace=True)
             log = directory / f"update-{step:06d}.json"
             report = dict(step=step, pass_index=pass_index, move_indices=list(indices), **metrics)
             if log.exists():

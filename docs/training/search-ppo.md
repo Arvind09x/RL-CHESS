@@ -1,6 +1,27 @@
 # Training stochastic MCTS with PPO
 
-**Milestone 1 passed CPU review. Milestone 2 completed a one-game CPU update and inference reload. Milestone 3A stopped with its second four-game batch ready for review.** Train one candidate from R1-mix, checkpoint `r1-mix-update-002303`. Its path is `runs/train/r1-mix/update-002303.pt` and its SHA-256 is `32045b10679e0b98a5a1dbbc08d05024b695c2efc0df16d565a3df13ffc3fbf2`. The question for this run is whether PPO improves playing strength with 128 traversals per move. The frozen starting checkpoint is the comparison and requires no second training run.
+**Train PPO-1 from the supervised P checkpoint and play it against the frozen round-one winner, R1-mix.** Both models start from the same P weights. The primary match asks which trained checkpoint plays stronger chess with the same stochastic search and 128 traversals per move.
+
+| Role in the main experiment | Checkpoint | SHA-256 |
+| --- | --- | --- |
+| P, initial weights for PPO-1 | `artifacts/p-1m/step-090000.pt` | `cf7442ee28969d7d93f5ab37a4829400f2c73efb319b6b08a1717d7adfe26dd2` |
+| R1-mix, frozen match opponent | `runs/train/r1-mix/update-002303.pt` | `32045b10679e0b98a5a1dbbc08d05024b695c2efc0df16d565a3df13ffc3fbf2` |
+
+The CPU milestones and B200 benchmarks below used the R1-mix pilot lineage. Their saved traces and checkpoints serve as engineering fixtures. Start PPO-1 in a fresh run directory with P's weights and a fresh PPO optimizer.
+
+## Combined optimization work before PPO-1
+
+Job 2447 established the buffered FP32 batch-16 collector as the reference at 1.623 real moves/s. The trainer already replays queued games at their recorded batch shape. The following changes form one implementation for the main experiment.
+
+| Area | Planned work |
+| --- | --- |
+| Board handling | Let search hand off an owned leaf without copying and replaying its move history again at the queue. Generate the terminal result and legal moves once per leaf and reuse them for encoding and expansion. Keep public input validation. Add incremental eight-position features and repetition tracking if they can reproduce the reference encoder and draw rules without a tree rewrite. |
+| Collection | Request six Slurm CPUs for collection and training. Five CPU search processes host 5/5/5/5/4 active games and feed one GPU inference owner. Keep each game's 128 traversals serial. Reuse inference output buffers once consumers own their results, consolidate device checks, and cache expanded relative-attention tensors for the lifetime of each frozen model. |
+| PPO replay and training | Connect the GPU collector and trainer through the normal training entry point. Retain replay activations when they fit GPU memory and aggregate diagnostics to reduce per-move synchronization. Keep replay inputs alive through backward and recompute differentiable priors and values at the current weights, including gradients through chronological backups. |
+
+Check feature bytes, legal moves, and terminal outcomes against the reference on fixed histories, including repetitions. On saved moves, check the 128 traversal counts, root visit vectors, same-weight ratios within `1e-6`, and agreement of losses and gradients with reference replay. Run one combined B200 benchmark on job 2447's 24 games and seeds. Compare the six-CPU result against the four-CPU reference at 1.623 moves/s and attribute the difference to the implementation and two additional CPUs together. Measure complete-game collection and a representative trainer minibatch through replay, backward and the optimizer step. Verify that the saved checkpoint reloads for the next rollout. Use the estimated time for collection and both training passes to set the PPO-1 budget.
+
+The six-CPU acceptance command, local results and PPO-1 launch instructions are in the [fast pipeline benchmark report](search-ppo-fast-benchmark.md).
 
 ## How to select each path
 
@@ -14,7 +35,7 @@ Search mode and checkpoint are independent settings. This lets the original and 
 
 ## Learning rule
 
-**PPO fine-tuning uses 100% fresh self-play and 0% Stockfish examples or labels.** Start from R1-mix. For each rollout batch, freeze the current network and use that same snapshot to play both White and Black. Both colors supply training examples for one shared network. The 75% self-play / 25% Stockfish recipe belongs to the existing mixed trainer. The PPO command must run with the Stockfish executable, label files and historical replay datasets absent.
+**PPO fine-tuning uses 100% fresh self-play and 0% Stockfish examples or labels.** Collect PPO-1's first rollout with frozen P. For each subsequent rollout, freeze the latest PPO-1 weights and use that snapshot to play both White and Black. Both colors supply training examples for one shared network. The 75% self-play / 25% Stockfish recipe belongs to the existing mixed trainer. The PPO command must run with the Stockfish executable, label files and historical replay datasets absent.
 
 - Start each move with a fresh tree. Pre-expand the root, then run exactly 128 serial traversals in training and fixed-budget evaluation. At every visited node sample a legal edge from `softmax(PUCT score / β)`. Preserve the engine's `sqrt(max(1, parent_visits))` convention, backed-up value perspective, and first-play value. Sample the played move in proportion to root visits and disable root noise.
 - Collect complete games with weights fixed. For every White and Black move, keep the board history, played move, full ordered search trace, expansion events, visit counts, old conditional log probabilities and pre-search root value. Apply the existing terminal rules. Only completed games contribute to either loss. If collection stops midgame, save the game and finish it with its original frozen snapshot. Apply the zero terminal bootstrap only when the game actually ends.
@@ -46,7 +67,7 @@ Use one direct critic loss. At each real move in a completed game, recompute the
 
 1. Record and replay one move through the search API using the actual R1-mix weights. Check the node counts, PPO ratios and gradients into both heads.
 2. Connect one completed game to the trainer. Before model evaluation or an optimizer step, replay must require exactly 128 recorded traversals and 128 total root visits per move, including when a truncated trace has internally consistent counts. Keep the per-move PPO divisor fixed at 128. Compute advantages separately for White and Black, apply the PPO and root WDL outcome losses, save the updated checkpoint, and load it through the normal inference entry point.
-3. Measure collection and replay separately on a small batch of the same trainer. Set the main run budget from those timings, train on fresh batches and evaluate against frozen R1-mix under the same search settings.
+3. Set the main run budget from the collection and replay benchmark. Train PPO-1 from P on fresh batches and evaluate it against frozen R1-mix under the same search settings.
 
 ## Reproduce the one-game CPU check
 
@@ -70,7 +91,7 @@ In the verified run, Black played `31...Qc2#`. The 62 real moves contained 7,936
 - Replay a fixed trace at collection weights. Require identical counts, matching log probabilities, and unit PPO ratios within numerical tolerance. On a tiny tree with one real move followed by a known terminal reward, enumerate the expected return and check its gradient against the initial PPO actor gradient for both heads, accounting for the fixed search-budget scale. Deliberately detaching the value backup must make that test fail. Check λ = 1 on a completed game as an arithmetic test for GAE.
 - Exercise existing training, replay, checkpoint, match and UCI entry points. Compare the original search's move and visit vector on fixed positions before and after integration. Load old and new model exports, run both search modes with each, and compare an interrupted PPO update with uninterrupted execution on a fixed fixture.
 - Use a short run of this same implementation to set β, ε, learning rate, batch size and training budget before the main run. Record replay cost, peak memory, conditional policy drift, fraction of ratios clipped and root visit distributions. Small changes to individual decisions can accumulate over a whole search.
-- Compare the trained checkpoint with its frozen starting checkpoint using the same stochastic search, 128 traversals, and predeclared paired openings with colors reversed. Report wins, draws, losses, score and uncertainty by opening pair. This match measures the gain over the starting engine under that search policy.
+- Play PPO-1 against frozen R1-mix with identical stochastic search settings and 128 traversals per move. Predeclare held-out openings and search seeds, play each opening with colors reversed, and report wins, draws, losses, score and uncertainty by opening pair. Record training data and compute for each recipe when interpreting the head-to-head result.
 
 ## Reproduce the bounded milestone 3A CPU pilot
 
@@ -221,7 +242,23 @@ A passing report requires all 16 reconstructed root vectors, 128 traversals per 
 
 ## Batch-16 input preparation and collection throughput
 
-After the job 2445 frozen-minibatch check, run the input benchmark from the B200 checkout.
+**Job 2447 passed. Use the buffered batch-16 collector and plan around 1.62 real moves/s on the measured B200 MIG workload.** The reported comparison used one full run per implementation, with the same step-72 checkpoint, 24 game seeds and 3,429 played moves.
+
+| Full-game collection | Job 2441 | Job 2447, buffered |
+| --- | ---: | ---: |
+| Elapsed time | 38m 04s | 35m 13s |
+| Real moves/s | 1.501 | 1.623 |
+| Completed games/hour | 37.8 | 40.9 |
+
+All 24 game trace digests matched across runs. Frozen replay matched all 16 root visit vectors in the first shuffled minibatch. The maximum absolute ratio error across its 4,717 decisions was `8.88e-16`.
+
+Input preparation improved most on partial batches. With one real position in 16 rows, median preparation fell from 3.28 to 0.32 ms. With eight, it fell from 4.37 to 2.82 ms. At a full 16 it went from 6.30 to 6.40 ms. The full-game collection rate improved by 8.1%.
+
+If the combined benchmark still shows low batch fill and collection limits the training budget, an optional concurrency comparison can use the same 48 predeclared standard-start games and seeds for both runs. Use the buffered 16-row evaluator, step-72 weights, four allocated CPUs and the same queue deadline in each. Set the active-game limit to 24 in one run and 32 in the other. The existing bounded scheduler refills each slot until the game list is exhausted. Compare real moves/s through the last completed game, actual requests per forward, time with fewer than 16 active games at the end, per-game trace digests and frozen replay. Job 2441 averaged 7.02 real positions per forward. The 24-active run on all 48 games supplies the direct comparator for 32 active.
+
+### Reproduce the job 2447 benchmark
+
+From the B200 checkout, run the input benchmark after the job 2445 frozen-minibatch check.
 
 ```sh
 git pull --ff-only origin main && sbatch jobs/b200/benchmark-search-ppo-inputs.sbatch

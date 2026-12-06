@@ -39,12 +39,15 @@ class FixedInputBuffers:
         self.masks = self.mask_source.to(parameter.device)
 
     def prepare(self, states):
-        fill = len(states)
+        rows = ((encode_position(s).features, legal_mask(s)) for s in states)
+        return self.prepare_encoded(rows, len(states))
+
+    def prepare_encoded(self, rows, fill):
         if not 0 < fill <= len(self.features):
             raise ValueError("real inputs must fit the fixed network batch")
-        for i, state in enumerate(states):
-            self.host_features[i] = encode_position(state).features
-            self.host_masks[i] = legal_mask(state)
+        for i, (features, mask) in enumerate(rows):
+            self.host_features[i] = features
+            self.host_masks[i] = mask
         # Restore the whole suffix even after a previous full batch or an interrupted encode.
         self.host_features[fill:] = self.pad_features
         self.host_masks[fill:] = self.pad_mask

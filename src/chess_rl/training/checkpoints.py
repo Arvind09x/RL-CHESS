@@ -39,6 +39,7 @@ MIXED_CHECKPOINT_VERSION = "m06-checkpoint-v2-mixed"
 CUDA_CHECKPOINT_VERSION = "m06-checkpoint-cuda-v2"
 CUDA_MIXED_CHECKPOINT_VERSION = "m06-checkpoint-cuda-v3-mixed"
 PPO_CHECKPOINT_VERSION = "m06-checkpoint-search-ppo-v1"
+CUDA_PPO_CHECKPOINT_VERSION = "m06-checkpoint-cuda-search-ppo-v1"
 MODEL_VERSION = "m06-gab-relative-qkv-v1"
 ORDER_VERSION = "d07-explicit-order-v1"
 
@@ -494,8 +495,8 @@ def _validate_payload(payload, expected_config=None):
     _fields(payload, ("version", "checkpoint_id", "contracts", "model_config", "model_state",
                      "model_training", "provenance", "training"), "checkpoint")
     _require(payload["version"] in (CHECKPOINT_VERSION, MIXED_CHECKPOINT_VERSION, CUDA_CHECKPOINT_VERSION,
-                                   CUDA_MIXED_CHECKPOINT_VERSION, PPO_CHECKPOINT_VERSION), "incompatible checkpoint version")
-    cuda = payload["version"] in (CUDA_CHECKPOINT_VERSION, CUDA_MIXED_CHECKPOINT_VERSION)
+                                   CUDA_MIXED_CHECKPOINT_VERSION, PPO_CHECKPOINT_VERSION, CUDA_PPO_CHECKPOINT_VERSION), "incompatible checkpoint version")
+    cuda = payload["version"] in (CUDA_CHECKPOINT_VERSION, CUDA_MIXED_CHECKPOINT_VERSION, CUDA_PPO_CHECKPOINT_VERSION)
     _require(type(payload["checkpoint_id"]) is str and bool(payload["checkpoint_id"]), "checkpoint ID required")
     _same(payload["contracts"], asdict(AdapterConfig()), "encoding/vocabulary/WDL order/ending policy")
     _fields(payload["model_config"], ModelConfig.__dataclass_fields__, "model configuration")
@@ -514,7 +515,7 @@ def _validate_payload(payload, expected_config=None):
     model.load_state_dict(payload["model_state"], strict=True)  # assign=False retains GAB identity
     training = payload["training"]
     mixed = payload["version"] in (MIXED_CHECKPOINT_VERSION, CUDA_MIXED_CHECKPOINT_VERSION)
-    ppo = payload["version"] == PPO_CHECKPOINT_VERSION
+    ppo = payload["version"] in (PPO_CHECKPOINT_VERSION, CUDA_PPO_CHECKPOINT_VERSION)
     order_field = "ppo_order" if ppo else ("mixed_state" if mixed else "data_order")
     fields = {"optimizer", "weights", "progress", order_field, "rng", "runtime"}
     _fields(training, fields | {"cuda_runtime"} if cuda else fields, "training state")
@@ -530,7 +531,9 @@ def _validate_payload(payload, expected_config=None):
     if ppo:
         _fields(training["ppo_order"], PPOOrder.__dataclass_fields__, "PPO order")
         order = PPOOrder(**training["ppo_order"])
-        _require(order.progress == progress, "PPO minibatch cursor/progress mismatch")
+        offset = payload["provenance"].get("prior_optimizer_steps", 0)
+        _require(type(offset) is int and offset >= 0, "invalid prior PPO update count")
+        _require(replace(order.progress, step=offset + order.progress.step) == progress, "PPO minibatch cursor/progress mismatch")
         _same(order.trace_batch_sha256, payload["provenance"].get("trace_batch_sha256"), "PPO trace batch")
     elif mixed:
         from .mixed import validate_optimizer_settings
@@ -603,8 +606,8 @@ def save_checkpoint(path, *, model, optimizer, checkpoint_id, provenance, weight
                     _require(tensor.device == (torch.device("cpu") if name == "step" else parameter.device),
                              f"invalid live Adam {name} placement")
         if ppo_order is not None:
-            _require(not cuda, "search PPO v1 checkpoints require CPU")
-            version, order_key, order = PPO_CHECKPOINT_VERSION, "ppo_order", ppo_order
+            version = CUDA_PPO_CHECKPOINT_VERSION if cuda else PPO_CHECKPOINT_VERSION
+            order_key, order = "ppo_order", ppo_order
         elif mixed_state is not None:
             version = CUDA_MIXED_CHECKPOINT_VERSION if cuda else MIXED_CHECKPOINT_VERSION
             order_key, order = "mixed_state", mixed_state
@@ -674,7 +677,7 @@ def restore_training(path, *, expected_config, expected_provenance, dataset=None
         payload = _read_payload(path)
         _same(payload.get("provenance"), expected_provenance, "training provenance")
         model, optimizer, config, weights, progress, order, numpy_state = _validate_payload(payload, expected_config)
-        ppo = payload["version"] == PPO_CHECKPOINT_VERSION
+        ppo = payload["version"] in (PPO_CHECKPOINT_VERSION, CUDA_PPO_CHECKPOINT_VERSION)
         _require(ppo == (expected_ppo_batch is not None), "PPO resume requires its frozen trace batch")
         if expected_weights is not None:
             _require(type(expected_weights) is LossWeights, "expected_weights must be LossWeights")

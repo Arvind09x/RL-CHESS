@@ -11,6 +11,8 @@ from chess_rl.adapter import (
     ChessState, Evaluation, TerminalResult, apply_move, legal_mask, terminal_result,
 )
 from chess_rl.contracts import MOVE_COUNT
+from chess_rl.adapter.outcomes import _inspect_search_leaf
+from chess_rl.adapter import encode_position, id_to_move
 from .evaluator import evaluate
 
 LeafResult = Evaluation | TerminalResult
@@ -107,9 +109,12 @@ def _copy_search_state(node: Node) -> ChessState:
     return result
 
 
-def _child_node(parent, move_id):
+def _child_node(parent, move_id, *, from_expanded_edge=False):
     state = _copy_search_state(parent)
-    apply_move(state, move_id)
+    if from_expanded_edge:
+        state.board.push(id_to_move(state, move_id))
+    else:
+        apply_move(state, move_id)
     node = object.__new__(Node)
     node._state, node.edges, node.result = state, {}, None
     return node
@@ -122,19 +127,33 @@ def _fresh_root(node):
     return result
 
 
+class EncodedLeafEvaluator:
+    """Internal search interface. Only independent arrays cross this boundary."""
+
+    def evaluate_encoded(self, features, mask):
+        raise NotImplementedError
+
+
 def expand(node: Node, evaluator: Evaluator = evaluate) -> LeafResult:
     """Idempotent expansion. Publish edges/result only after successful checks."""
     if node.result is not None:
         return node.result
-    outcome = terminal_result(node._state)
+    prepared = isinstance(evaluator, EncodedLeafEvaluator)
+    if prepared:
+        outcome, mask = _inspect_search_leaf(node._state)
+    else:
+        outcome = terminal_result(node._state)
     if outcome is not None:
         node.result = outcome
         return outcome
-    results = evaluator([node.state])
+    if prepared:
+        results = [evaluator.evaluate_encoded(encode_position(node._state).features, mask.copy())]
+    else:
+        results = evaluator([node.state])
+        mask = legal_mask(node._state)
     if len(results) != 1 or not isinstance(results[0], Evaluation):
         raise ValueError("Nonterminal evaluate([state]) must return one Evaluation")
     result = results[0]
-    mask = legal_mask(node._state)
     ids = np.flatnonzero(mask)
     if not len(ids):
         raise ValueError("Nonterminal node must have at least one legal move")
@@ -291,7 +310,7 @@ def traverse(root: Node, config: SearchConfig = SearchConfig(), evaluator: Evalu
     while isinstance(node.result, Evaluation):
         edge = selector(node, config)
         if edge.child is None:
-            edge.child = _child_node(node, edge.move_id)
+            edge.child = _child_node(node, edge.move_id, from_expanded_edge=isinstance(evaluator, EncodedLeafEvaluator))
         child = edge.child
         path.append(PathStep(node, edge, child))
         node = child

@@ -1,0 +1,169 @@
+"""Prepared leaf parity and durable fast-collector/trainer boundaries."""
+import numpy as np
+import pytest
+import torch
+
+from chess_rl.adapter import encode_position, legal_mask, make_state, terminal_result
+from chess_rl.adapter.outcomes import _inspect_search_leaf
+from chess_rl.search.puct import EncodedLeafEvaluator, Node, expand
+from chess_rl.selfplay_campaign import _sha256
+from chess_rl.training.checkpoints import load_inference, restore_training
+from chess_rl.training.search_ppo import TrainSettings, game_samples, train_batch, update_minibatch
+from chess_rl.training.search_ppo_fast import collect_fast
+from chess_rl.training.search_ppo_run import fast_plan, open_games
+from scripts.benchmark_search_ppo_collection import game_list
+from scripts.benchmark_search_ppo_replay import compare_gradients, compare_losses
+from scripts.benchmark_search_ppo_fast import compare_games
+from .test_checkpoints import saved
+from .test_search_ppo_collection import one_thread
+
+
+@pytest.mark.parametrize("fen,moves", [
+    (None, ("g1f3", "g8f6", "f3g1", "f6g8") * n) for n in (1, 2, 4)
+] + [
+    ("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", ()),
+    (None, ("e2e4", "a7a6", "e4e5", "d7d5")),
+    ("7k/P7/8/8/8/8/7p/K7 w - - 0 1", ()),
+    ("7k/8/8/8/8/8/R7/K7 w - - 150 80", ()),
+    ("7k/8/8/8/8/8/R7/K7 w - - 100 80", ()),
+    ("7k/6Q1/5K2/8/8/8/8/8 b - - 150 80", ()),
+    ("7k/5Q2/5K2/8/8/8/8/8 b - - 0 80", ()),
+    ("7k/8/8/8/8/8/8/K7 w - - 0 80", ()),
+])
+def test_prepared_leaf_matches_reference(fen, moves):
+    state = make_state(fen, moves)
+    outcome, mask = _inspect_search_leaf(state)
+    reference = terminal_result(state)
+    if reference is not None:
+        assert (outcome.ending_reason, outcome.winner, outcome.value) == (
+            reference.ending_reason, reference.winner, reference.value)
+        assert mask is None
+        return
+    assert outcome is None
+    assert mask.tobytes() == legal_mask(state).tobytes()
+
+    class Inspect(EncodedLeafEvaluator):
+        def evaluate_encoded(self, features, mask):
+            from chess_rl.adapter import Evaluation
+            assert features.tobytes() == encode_position(state).features.tobytes()
+            assert mask.tobytes() == legal_mask(state).tobytes()
+            return Evaluation(mask / mask.sum(), [0., 1., 0.], 0.)
+
+    root = Node(state)
+    expand(root, Inspect())
+    assert list(root.edges) == list(np.flatnonzero(mask))
+
+
+def test_fast_resume_then_train_and_continue_adam(tmp_path, saved):
+    from chess_rl.selfplay_batching import collector_for
+    from chess_rl.training.search_ppo_collection import collect_queued_games
+    sha = _sha256(saved["path"])
+    plan = fast_plan(saved["path"], sha, "cpu")
+    # Two independent processes, two concurrent games, and two different histories.
+    plan["execution"]["games_per_worker"] = 1
+    jobs = game_list(2, fixture=True)
+    path = tmp_path / "fast"
+    with pytest.raises(RuntimeError, match="interrupted after"):
+        collect_fast(path, plan, jobs, beta=.35, stop_at=("game-001", 0))
+    committed = (path / "game-001/move-0000.json").read_bytes()
+    result = collect_fast(path, plan, jobs, beta=.35)
+    assert (path / "game-001/move-0000.json").read_bytes() == committed
+    ref_plan = plan | dict(execution=plan["execution"] | dict(workers=1, games_per_worker=2))
+    with collector_for(ref_plan) as (collector, checkpoint):
+        _, expected = collect_queued_games(tmp_path / "reference", ref_plan, jobs, collector, checkpoint, beta=.35)
+    assert all(r["matched"] for r in compare_games(tmp_path / "reference", path, expected, result["games"]))
+    games = open_games(path, result, sha)
+    settings = TrainSettings(batch_size=2)
+    samples = [game_samples(game)[0] for game in games.values()]
+    variants = []
+    for recompute in (True, False):
+        model = load_inference(saved["path"]).model
+        optimizer = torch.optim.Adam(model.parameters())
+        gradients = {}
+        optimizer.register_step_pre_hook(lambda *_: gradients.update({k: p.grad.detach().clone()
+                                                                       for k,p in model.named_parameters()}))
+        metrics = update_minibatch(model, optimizer, samples, clip_epsilon=.2, value_weight=1,
+                                   check_behavior=True, activation_checkpointing=recompute)
+        variants.append((metrics, gradients))
+    compare_losses(variants[0][0], variants[1][0])
+    compare_gradients(variants[0][1], variants[1][1])
+    model, first = train_batch(tmp_path / "train", games, checkpoint, sha, settings,
+                               stop_after_updates=1, retain=True)
+    loaded = load_inference(first)
+    assert all(torch.equal(t, loaded.model.state_dict()[k]) for k,t in model.state_dict().items())
+    restored = restore_training(first, expected_config=loaded.config, expected_provenance=loaded.provenance,
+                                expected_ppo_batch=loaded.provenance["trace_batch_sha256"])
+    updated_sha = _sha256(first)
+    next_games = open_games(tmp_path / "next", collect_fast(tmp_path / "next", fast_plan(first, updated_sha, "cpu"),
+                                                            jobs[:1], beta=.35), updated_sha)
+    _, second = train_batch(tmp_path / "train2", next_games, loaded, updated_sha, settings,
+                            previous_update=restored, stop_after_updates=1, retain=True)
+    payload = torch.load(second, weights_only=True)
+    assert payload["training"]["progress"]["step"] == 2
+    assert all(s["step"].item() == 2 for s in payload["training"]["optimizer"]["state"]["state"].values())
+
+
+
+def test_rollout_driver_resumes_first_step_and_freezes_latest_weights(tmp_path, saved, monkeypatch):
+    from types import SimpleNamespace
+    from chess_rl.training import search_ppo_run as driver
+    from chess_rl.selfplay import _read
+
+    args = SimpleNamespace(directory=tmp_path, checkpoint=saved["path"], checkpoint_sha256=_sha256(saved["path"]),
+                           seed=2303, beta=.35, batch_size=16, learning_rate=1e-5, games_per_rollout=1,
+                           rollouts=2, device="cpu", recompute=False)
+    collect = driver.collect_fast
+    def short_game(folder, plan, jobs, **kwargs):
+        fixture = game_list(1, fixture=True)[0]
+        jobs = [job | dict(initial_fen=fixture["initial_fen"], history_complete=False) for job in jobs]
+        return collect(folder, plan, jobs, **kwargs)
+
+    monkeypatch.setattr(driver, "collect_fast", short_game)
+    train = driver.train_batch
+    def interrupt(*args, **kwargs):
+        train(*args, **kwargs, stop_after_updates=1)
+        raise InterruptedError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(driver, "train_batch", interrupt)
+        with pytest.raises(InterruptedError):
+            driver.run_fast(args)
+    first = tmp_path / "rollout-0001/training/update-000001.pt"
+    committed = _sha256(first)
+    driver.run_fast(args)
+    assert _sha256(first) == committed
+    first_boundary = _read(tmp_path / "rollout-0001/trained.json")
+    second = tmp_path / "rollout-0002"
+    assert _read(second / "game-001/collection.json")["checkpoint_sha256"] == first_boundary["sha256"]
+    boundary = _read(second / "trained.json")
+    payload = torch.load(second / "training" / boundary["checkpoint"], weights_only=True)
+    assert payload["training"]["progress"]["step"] == 4
+
+
+def test_cuda_ppo_checkpoint_schema_on_cpu(saved, tmp_path):
+    from chess_rl.training.checkpoints import CUDA_PPO_CHECKPOINT_VERSION, CheckpointError
+    from .test_cuda_support import cuda_payload
+
+    payload = cuda_payload(saved)
+    payload["version"] = CUDA_PPO_CHECKPOINT_VERSION
+    training = payload["training"]
+    del training["data_order"]
+    payload["provenance"]["trace_batch_sha256"] = "1" * 64
+    training["ppo_order"] = dict(trace_batch_sha256="1" * 64, pass_index=0, order=(1, 0), cursor=2, batch_size=2)
+    path = tmp_path / "cuda-ppo.pt"
+    torch.save(payload, path)
+    loaded = load_inference(path)
+    assert all(torch.equal(t, payload["model_state"][k]) for k, t in loaded.model.state_dict().items())
+    payload["provenance"]["prior_optimizer_steps"] = 1
+    torch.save(payload, path)
+    with pytest.raises(CheckpointError, match="cursor/progress"):
+        load_inference(path)
+
+
+@pytest.mark.parametrize("allocation,count", [("6", 6), ("6(x1)", 6), ("4", 4), ("6(x2)", None), ("", None)])
+def test_single_node_allocation(monkeypatch, allocation, count):
+    from scripts.benchmark_search_ppo_fast import slurm_allocation
+
+    monkeypatch.setenv("SLURM_CPUS_PER_TASK", "6")
+    monkeypatch.setenv("SLURM_JOB_CPUS_PER_NODE", allocation)
+    assert slurm_allocation()["allocated_cpus"] == count

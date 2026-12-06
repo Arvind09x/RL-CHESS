@@ -1,0 +1,74 @@
+# Fast search-PPO acceptance and launch
+
+The B200 acceptance compares a six-CPU implementation with job 2447's four-CPU reference. Attribute the measured change to **the implementation and two additional CPUs together**. Job 2447 completed 24 standard-start games and 3,429 moves in 35m 13s at 1.623 moves/s (40.9 games/hour). At those game lengths the collection target of 75–100 games/hour corresponds to 2.98–3.97 moves/s.
+
+## Measured local result, December 6
+
+The step-72 CPU correctness run passed with five observed worker processes hosting 5/5/5/5/4 slots and one inference owner. It used the two saved rule-ending FENs across 24 seeds. All 24 complete game traces matched the saved reference under its original metadata. The 72 real moves each had 128 traversals. The first shuffled 16 moves replayed at shape `[16, 64, 128]`.
+
+| CPU correctness measurement | Result |
+| --- | ---: |
+| Exact root visit vectors in the first minibatch | 16 / 16 |
+| Internal decisions checked | 3,679 |
+| Maximum absolute ratio error | 8.88 × 10⁻¹⁶ |
+| PPO loss, retained and recomputed | −0.0019287984269112722 |
+| Outcome loss, retained and recomputed | 0.008823872311040759 |
+| Maximum absolute gradient difference, 215 parameter tensors | 0 |
+| Mean real rows per 16-row forward | 11.68 |
+
+The real Adam step saved and reloaded successfully. Its frozen export completed the following three-ply handoff game. All 19 fast-path tests passed, including interruption after a journaled move, resumption after the first optimizer step, Adam continuation across two rollouts, board-rule parity and CPU-allocation parsing. The focused search, checkpoint, evaluator and runner regression checks also passed.
+
+The local fixture recorded 138.85 s for collection, 28.01 s for replay, 46.74 s for backward and 81.61 s for the whole minibatch. Other CPU tests ran concurrently. The machine-readable report includes every game digest, worker PID, batch fill and per-move check. [Local CPU acceptance JSON](../../runs/benchmarks/search-ppo-fast-5workers-cpu/acceptance.json)
+
+B200 submission is user-operated. The six-CPU B200 timing, GPU memory peak, combined speedup and measured full-cycle budget are pending.
+
+## Submit one B200 acceptance job
+
+Use the cluster checkout containing the pinned CUDA environment, the step-72 checkpoint listed in `jobs/b200/search-ppo-step72.sha256`, and job 2447's `runs/benchmarks/search-ppo-inputs-2447/{comparison.json,collection.json,on/}`.
+
+```sh
+cd ~/projects/RL-Chess &&
+  git pull --ff-only origin main &&
+  sha256sum -c jobs/b200/search-ppo-step72.sha256 &&
+  sbatch jobs/b200/accept-search-ppo.sbatch
+```
+
+The job requests one task and six CPUs on one node in `gpu-small` under the `student` account. It checks the B200 MIG profile, the CPU request and the allocated CPU count from Slurm. The report records the per-node allocation, CPU affinity and worker PIDs with their slot counts. Five CPU processes host 5/5/5/5/4 game slots. The sixth process owns inference. Each game uses the pinned FP32 model, its original seed, β = 0.35, a new tree per real move, and 128 serial traversals. Shared input and output rows are private to each slot until the owner replies. The maximum wait is 20 ms and partial inference batches use standard-start padding to 16. The buffered reference command remains in `jobs/b200/benchmark-search-ppo-inputs.sbatch`.
+
+After the job exits, replace `JOBID` with the number printed by `sbatch`.
+
+```sh
+sacct -j JOBID --format=JobID,State,Elapsed,AllocCPUS,ExitCode
+cat runs/benchmarks/search-ppo-fast-JOBID/acceptance.json
+```
+
+`throughput_comparison` gives the combined speedup and percentage change relative to 1.623 moves/s. `collection` includes elapsed seconds, moves/s, games/hour, the fill histogram and mean real positions per forward. The collection interval covers worker startup through shutdown. Model load and warm-up have an additional inclusive timer. The v1 journal digest includes the queue topology and runtime. For each game the job reports its native journal digest and the digest of its new ordered move records under the reference metadata. It checks all game IDs, seeds, outcomes and trace content, including recorded log probabilities. A mismatch identifies the game, first differing zero-based ply, differing fields and first differing traversal where applicable.
+
+`frozen_replay` records every move's traversal count, reconstructed root vector agreement, forward shape, decision count and largest ratio error. The first 16 shuffled moves must pass all 4,717 likelihood checks at absolute tolerance `1e-6`. `update` measures that same minibatch through an actual Adam step. Replay and backward use CUDA events. The whole-minibatch timer includes diagnostics, gradient checks and Adam. Checkpoint publication and peak allocated GPU bytes are reported separately. The job reloads model and optimizer, checks weight tensors and Adam progress, then completes a short rule-ending game using the updated checkpoint. This disposable handoff uses the engineering weights.
+
+## Set the training volume
+
+For the reference lengths, each PPO pass takes 215 optimizer steps, including its smaller final minibatch. The projection charges 430 steps, using the measured batch-16 update and checkpoint-publication times. It includes collection, reopening the games and preparing the pooled training batch. It prices the two partial minibatches as full batches. One timed minibatch supplies the estimate, so game lengths and replay depths in later P rollouts will affect realized cost. The 17.15 s historical measurement used eight leaves per forward.
+
+Use `budget.estimated_cycle_seconds` for one 24-game collection and both training passes. For a budget of H GPU-hours, train `24 × floor(3600 × H / estimated_cycle_seconds)` games in complete rollouts. The report includes the resulting recommendation for 24 GPU-hours. Start with one 24-game rollout until the six-CPU B200 measurement is available.
+
+## Launch PPO-1
+
+From the staged repository root, this command launches one 24-game rollout and trains both passes. Its optional positional argument is the total rollout count, including previously completed rollouts.
+
+```sh
+sbatch jobs/b200/train-search-ppo.sbatch 1
+```
+
+The first launch uses a fresh `runs/train/ppo-1`, checks P at `artifacts/p-1m/step-090000.pt`, and initializes fresh Adam state. Later rollouts freeze the latest PPO-1 export for both players and carry forward the optimizer moments. Repeating the command with the same run directory resumes from the journal and optimizer checkpoints. The strength comparison uses frozen R1-mix at `runs/train/r1-mix/update-002303.pt`, identical stochastic search, 128 traversals and color-reversed opening pairs.
+
+## Reproduce local correctness
+
+From the Mac checkout, with the saved December 5 CPU fixture and the pinned step-72 checkpoint present, run the following into a fresh benchmark directory.
+
+```sh
+PYTHONPATH=src:. .venv/bin/python -m pytest -q tests/test_search_ppo_fast.py
+PYTHONPATH=src:. OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 .venv/bin/python \
+  scripts/benchmark_search_ppo_fast.py --cpu-fixture \
+  --output runs/benchmarks/search-ppo-fast-cpu-repeat
+```

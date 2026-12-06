@@ -27,11 +27,20 @@ class RelativeQKV(nn.Module):
         index = index + file[:, None] - file[None, :] + 7
         self.register_buffer("index", index, persistent=False)
 
+    def freeze_expansions(self):
+        """Only used on the private, immutable collection model."""
+        if any(p.requires_grad for p in self.parameters()):
+            raise RuntimeError("expanded relative tables require frozen parameters")
+        self._expanded = tuple(table[:, self.index] for table in (self.q, self.k, self.v))
+
     def logits(self, q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
         """Unscaled q_i·U_delta + k_j·T_delta, [B,8,64,64]."""
-        return (torch.einsum("bhid,hijd->bhij", q, self.q[:, self.index])
-                + torch.einsum("bhjd,hijd->bhij", k, self.k[:, self.index]))
+        q_table, k_table = (self._expanded[:2] if hasattr(self, "_expanded") else
+                            (self.q[:, self.index], self.k[:, self.index]))
+        return (torch.einsum("bhid,hijd->bhij", q, q_table)
+                + torch.einsum("bhjd,hijd->bhij", k, k_table))
 
     def values(self, probability: torch.Tensor) -> torch.Tensor:
         """sum_j alpha[i,j] V_delta, using the same dropped probabilities."""
-        return torch.einsum("bhij,hijd->bhid", probability, self.v[:, self.index])
+        table = self._expanded[2] if hasattr(self, "_expanded") else self.v[:, self.index]
+        return torch.einsum("bhij,hijd->bhid", probability, table)

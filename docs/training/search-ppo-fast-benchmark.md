@@ -20,7 +20,7 @@ The real Adam step saved and reloaded successfully. Its frozen export completed 
 
 The local fixture recorded 138.85 s for collection, 28.01 s for replay, 46.74 s for backward and 81.61 s for the whole minibatch. Other CPU tests ran concurrently. The machine-readable report includes every game digest, worker PID, batch fill and per-move check. [Local CPU acceptance JSON](../../runs/benchmarks/search-ppo-fast-5workers-cpu/acceptance.json)
 
-B200 job 2450 completed the same 24 games and 3,429 moves at 6.361 moves/s. Collection took about 8m 59s, a 3.92× throughput improvement over job 2447. The optimizer-step timing and full-cycle budget are pending.
+B200 job 2450 completed the same 24 games and 3,429 moves at 6.361 moves/s. Collection took about 8m 59s, a 3.92× throughput improvement over job 2447. The subsequent timing job measured 13.287 s for the first 16-move update and 0.230 s to publish its checkpoint. At these game lengths the estimated 24-game cycle is 6,360 s (1h 46m), including both PPO passes.
 
 ## Submit one B200 acceptance job
 
@@ -66,17 +66,19 @@ From the cluster checkout, submit `sbatch jobs/b200/time-search-ppo.sbatch` to t
 
 For the reference lengths, each PPO pass takes 215 optimizer steps, including its smaller final minibatch. The projection charges 430 steps, using the measured batch-16 update and checkpoint-publication times. It includes collection, reopening the games and preparing the pooled training batch. It prices the two partial minibatches as full batches. One timed minibatch supplies the estimate, so game lengths and replay depths in later P rollouts will affect realized cost. The 17.15 s historical measurement used eight leaves per forward.
 
-Use `budget.estimated_cycle_seconds` for one 24-game collection and both training passes. For a budget of H GPU-hours, train `24 × floor(3600 × H / estimated_cycle_seconds)` games in complete rollouts. The report includes the resulting recommendation for 24 GPU-hours. Start with one 24-game rollout until the six-CPU B200 measurement is available.
+Use `budget.estimated_cycle_seconds` for one 24-game collection and both training passes. For a budget of H GPU-hours, train `24 × floor(3600 × H / estimated_cycle_seconds)` games in complete rollouts. The measured minibatch projects 312 games in 24 GPU-hours. The first production rollout supplies the actual cycle time from P.
 
 ## Launch PPO-1
 
-From the staged repository root, this command launches one 24-game rollout and trains both passes. Its optional positional argument is the total rollout count, including previously completed rollouts.
+From the staged cluster repository, submit the saved-position check and the first production rollout together.
 
 ```sh
-sbatch jobs/b200/train-search-ppo.sbatch 1
+git pull --ff-only origin main && sbatch jobs/b200/first-search-ppo.sbatch
 ```
 
-The first launch uses a fresh `runs/train/ppo-1`, checks P at `artifacts/p-1m/step-090000.pt`, and initializes fresh Adam state. Later rollouts freeze the latest PPO-1 export for both players and carry forward the optimizer moments. Repeating the command with the same run directory resumes from the journal and optimizer checkpoints. The strength comparison uses frozen R1-mix at `runs/train/r1-mix/update-002303.pt`, identical stochastic search, 128 traversals and color-reversed opening pairs.
+The check reads job 2457's `audit.json` and the saved reference journals from job 2447. It rebuilds the worst promotion with both settings of the promotion projection's parameter flag and records both log probabilities. It repeats the original searches on all 72 affected plies using the current inference owner, checks the sampled paths against the reference and checks the new probabilities with the frozen trainer at `1e-6`. The job saves its report in `runs/benchmarks/search-ppo-promotion-JOBID/check.json` and starts training only if the check passes.
+
+Training uses `runs/train/ppo-1`, checks P at `artifacts/p-1m/step-090000.pt`, and initializes fresh Adam state for rollout 1. It collects 24 games and trains two passes. `slurm-ppo-first-JOBID.out` reports progress. On completion `runs/train/ppo-1/rollout-0001/trained.json` records the checkpoint and the measured collection, training and total seconds. On resubmission the trainer resumes from its journals, labels timing for a partial rollout, and skips a completed rollout. Later rollouts freeze the latest PPO-1 weights and continue Adam. R1-mix is the frozen match opponent.
 
 ## Reproduce local correctness
 

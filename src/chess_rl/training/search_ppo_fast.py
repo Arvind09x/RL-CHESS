@@ -17,9 +17,27 @@ from chess_rl.model.relative import RelativeQKV
 from chess_rl.runtime import configure
 from chess_rl.search.puct import EncodedLeafEvaluator
 from chess_rl.search.real_evaluator import FixedInputBuffers
+from chess_rl.selfplay import _read
 from chess_rl.selfplay_execution import Execution, session_runtime
 from chess_rl.training.checkpoints import load_inference
 from chess_rl.training.search_ppo import collect_game
+
+
+LEGACY_COLLECTOR = "process-shared-leaves-v1"
+CURRENT_COLLECTOR = "process-shared-leaves-v2"
+
+
+def journal_collector(settings_files):
+    versions = {_read(file)["execution"]["collector"] for file in settings_files if file.exists()}
+    if len(versions) > 1 or versions - {LEGACY_COLLECTOR, CURRENT_COLLECTOR}:
+        raise ValueError(f"incompatible saved collector versions: {sorted(versions)}")
+    return next(iter(versions), CURRENT_COLLECTOR)
+
+
+def decode_leaf(row):
+    wdl = row[MOVE_COUNT:]
+    # Evaluation owns a copy, so the inference slot can reuse this row.
+    return Evaluation(row[:MOVE_COUNT], wdl, float(wdl[0] - wdl[2]))
 
 
 class _Slot(EncodedLeafEvaluator):
@@ -37,9 +55,7 @@ class _Slot(EncodedLeafEvaluator):
         self.pipe.send(("leaf", monotonic()))
         if self.pipe.recv() != "ready":
             raise RuntimeError("unexpected inference reply")
-        wdl = self.output[MOVE_COUNT:]
-        # Evaluation copies its inputs before the slot can submit another leaf.
-        return Evaluation(self.output[:MOVE_COUNT], wdl, float(wdl[0] - wdl[2]))
+        return decode_leaf(self.output)
 
 
 def _worker(slots, directory, sha, checkpoint_id, settings, beta, stop_at):
@@ -72,9 +88,12 @@ def _worker(slots, directory, sha, checkpoint_id, settings, beta, stop_at):
 
 class _FrozenOwner:
     def __init__(self, checkpoint, size):
-        self.model = checkpoint.model.eval().requires_grad_(False)
+        # Forward is already inference-only. Preserve the reference parameter flags:
+        # PyTorch consults them when dispatching the strided promotion projection.
+        self.model = checkpoint.model.eval()
         for module in self.model.modules():
             if isinstance(module, RelativeQKV):
+                module.requires_grad_(False)
                 module.freeze_expansions()
         self.inputs = FixedInputBuffers(next(self.model.parameters()), size)
         self.output = torch.empty(size, MOVE_COUNT + 3, dtype=torch.float32)
@@ -107,10 +126,13 @@ def collect_fast(directory, plan, jobs, *, beta, stop_at=None):
             raise ValueError("frozen checkpoint SHA-256 mismatch")
         stream.seek(0)
         checkpoint = load_inference(stream, device=plan["device"])
+    version = journal_collector(directory / job["game_id"] / "collection.json" for job in jobs)
+    if version == LEGACY_COLLECTOR:
+        checkpoint.model.requires_grad_(False)
     owner = _FrozenOwner(checkpoint, execution.batch_size)
     for _ in range(2):
         owner.forward([(owner.inputs.pad_features, owner.inputs.pad_mask)])
-    settings = dict(collector="process-shared-leaves-v1", queue=plan["execution"],
+    settings = dict(collector=version, queue=plan["execution"],
                     runtime=session_runtime(plan["device"], plan))
     ctx = get_context("spawn")
     slots = min(len(jobs), plan["max_active_games"], execution.workers * execution.games_per_worker)

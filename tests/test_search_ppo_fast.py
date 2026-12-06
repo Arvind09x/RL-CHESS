@@ -18,6 +18,56 @@ from .test_checkpoints import saved
 from .test_search_ppo_collection import one_thread
 
 
+def test_collector_version_for_new_and_interrupted_rollouts(tmp_path):
+    from chess_rl.selfplay import _write
+    from chess_rl.training.search_ppo_fast import CURRENT_COLLECTOR, LEGACY_COLLECTOR, journal_collector
+    files = [tmp_path / name for name in ("first.json", "second.json")]
+    assert journal_collector(files) == CURRENT_COLLECTOR
+    _write(files[0], dict(execution=dict(collector=LEGACY_COLLECTOR)))
+    assert journal_collector(files) == LEGACY_COLLECTOR
+    _write(files[1], dict(execution=dict(collector=CURRENT_COLLECTOR)))
+    with pytest.raises(ValueError, match="incompatible"):
+        journal_collector(files)
+
+
+def test_promotion_gate_recollects_the_move_and_checks_the_trainer(tmp_path, saved):
+    from dataclasses import asdict, replace
+    from chess_rl.search.ppo import record_move
+    from chess_rl.search.real_evaluator import RealEvaluator
+    from chess_rl.selfplay import _write
+    from scripts.check_search_ppo_promotions import check_move, check_saved
+
+    path = saved["path"]
+    sha = _sha256(path)
+    state = make_state("7k/P7/8/8/8/8/7p/K7 w - - 99 80")
+    reference = RealEvaluator(path, fixed_batch_size=16)
+    trace = record_move(state, reference, seed=11, beta=.35)
+    folder = tmp_path / "game-001"
+    folder.mkdir()
+    _write(folder / "collection.json", dict(checkpoint_sha256=sha))
+    _write(folder / "move-0000.json", asdict(trace))
+    i, j, promo = next((i, j, c) for i, t in enumerate(trace.traversals)
+                       for j, c in enumerate(t.choices) if c.move_id >= 4096)
+    loc = dict(game_id=folder.name, ply=0, traversal=i, choice=j, move_id=promo.move_id,
+               reference_log_prob=promo.old_log_prob, fast_log_prob=promo.old_log_prob - 4e-6)
+    decisions = sum(len(t.choices) for t in trace.traversals)
+    audit = dict(outlier_details=[loc], affected_move_replay=dict(
+        worst_fast=loc, decisions=decisions, moves=1, outliers_checked=1))
+    report = dict(plies=[])
+    check_saved(audit, tmp_path, path, sha, "cpu", report)
+    assert report["passed"] and report["flagged_checked"] == 1
+    assert report["decisions_checked"] == decisions
+    assert report["promotion"]["corrected_log_prob"] == pytest.approx(promo.old_log_prob, abs=1e-6)
+
+    traversal = trace.traversals[i]
+    choices = list(traversal.choices)
+    choices[j] = replace(promo, old_log_prob=loc["fast_log_prob"])
+    traversals = list(trace.traversals)
+    traversals[i] = replace(traversal, choices=tuple(choices))
+    bad = check_move(trace, replace(trace, traversals=tuple(traversals)), reference.checkpoint.model)
+    assert not bad["passed"] and bad["ratios_outside_tolerance"] == 1 and bad["max_replay_error"] > 1e-6
+
+
 @pytest.mark.parametrize("fen,moves", [
     (None, ("g1f3", "g8f6", "f3g1", "f6g8") * n) for n in (1, 2, 4)
 ] + [
@@ -133,9 +183,13 @@ def test_rollout_driver_resumes_first_step_and_freezes_latest_weights(tmp_path, 
     driver.run_fast(args)
     assert _sha256(first) == committed
     first_boundary = _read(tmp_path / "rollout-0001/trained.json")
+    assert not first_boundary["timing"]["fresh_rollout"]
     second = tmp_path / "rollout-0002"
     assert _read(second / "game-001/collection.json")["checkpoint_sha256"] == first_boundary["sha256"]
     boundary = _read(second / "trained.json")
+    assert boundary["timing"]["fresh_rollout"] and boundary["timing"]["games"] == 1
+    assert boundary["timing"]["elapsed_seconds"] == pytest.approx(
+        boundary["timing"]["collection_seconds"] + boundary["timing"]["training_seconds"])
     payload = torch.load(second / "training" / boundary["checkpoint"], weights_only=True)
     assert payload["training"]["progress"]["step"] == 4
 

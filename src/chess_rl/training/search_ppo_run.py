@@ -1,6 +1,7 @@
 """Fresh frozen rollouts and durable two-pass updates for search PPO."""
 from dataclasses import asdict
 import random
+from time import perf_counter
 
 import chess
 import numpy as np
@@ -64,7 +65,12 @@ def run_fast(args):
             jobs.append(dict(game_id=name, seed=turn_seed(args.seed, index, name),
                              initial_fen=chess.STARTING_FEN, history_complete=True))
         plan = fast_plan(path, sha, args.device)
+        fresh = not folder.exists()
+        started = perf_counter()
+        print(f"Rollout {index + 1}: collecting {len(jobs)} games", flush=True)
         report = collect_fast(folder, plan, jobs, beta=args.beta)
+        collected = perf_counter()
+        print(f"Rollout {index + 1}: {report['total_real_moves']} moves, starting two PPO passes", flush=True)
         games = open_games(folder, report, sha)
         frozen = load_inference(path, device=args.device)
         previous = None
@@ -74,7 +80,13 @@ def run_fast(args):
         _, path = train_batch(folder / "training", games, frozen, sha, settings,
                               previous_update=previous, retain=not args.recompute)
         new_sha = _sha256(path)
-        _write(boundary, dict(collection_sha256=sha, checkpoint=path.name, sha256=new_sha))
+        finished = perf_counter()
+        timing = dict(fresh_rollout=fresh, games=len(games), real_moves=report["total_real_moves"],
+                      collection_seconds=collected - started, training_seconds=finished - collected,
+                      elapsed_seconds=finished - started)
+        _write(boundary, dict(collection_sha256=sha, checkpoint=path.name, sha256=new_sha, timing=timing))
+        scope = "full rollout" if fresh else "resumed invocation"
+        print(f"Rollout {index + 1} complete ({scope}): {timing['elapsed_seconds'] / 60:.1f} minutes", flush=True)
         sha = new_sha
         del games, frozen, previous, _
     print(f"Final PPO checkpoint {path} sha256={sha}", flush=True)

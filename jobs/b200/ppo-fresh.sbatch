@@ -12,7 +12,7 @@
 set -euo pipefail
 action=${1:-train}
 if [[ $# -gt 1 ]]; then
-    echo "Usage: bash ppo-fresh.sbatch {preview-pilot|prune-pilot}, or sbatch ppo-fresh.sbatch" >&2
+    echo "Usage: bash jobs/b200/ppo-fresh.sbatch {preview-pilot|prune-pilot}, or sbatch jobs/b200/ppo-fresh.sbatch" >&2
     exit 2
 fi
 case "$action" in

@@ -20,7 +20,7 @@ The real Adam step saved and reloaded successfully. Its frozen export completed 
 
 The local fixture recorded 138.85 s for collection, 28.01 s for replay, 46.74 s for backward and 81.61 s for the whole minibatch. Other CPU tests ran concurrently. The machine-readable report includes every game digest, worker PID, batch fill and per-move check. [Local CPU acceptance JSON](../../runs/benchmarks/search-ppo-fast-5workers-cpu/acceptance.json)
 
-B200 submission is user-operated. The six-CPU B200 timing, GPU memory peak, combined speedup and measured full-cycle budget are pending.
+B200 job 2450 completed the same 24 games and 3,429 moves at 6.361 moves/s. Collection took about 8m 59s, a 3.92× throughput improvement over job 2447. The optimizer-step timing and full-cycle budget are pending.
 
 ## Submit one B200 acceptance job
 
@@ -55,6 +55,12 @@ The audit writes `runs/benchmarks/search-ppo-audit-JOBID/audit.json` and prints 
 Job 2455 found identical game and search structure across 998,298 decisions. The two collectors' stored probabilities exceeded the ratio tolerance at 171 decisions. Frozen replay of the fast collector's first minibatch had maximum ratio error `7.62e-7` across 4,717 decisions.
 
 Run `sbatch jobs/b200/replay-search-ppo-outliers.sbatch` to test those 171 decisions directly. At the frozen step-72 weights, this job replays every decision on each affected ply using the trainer's padded batch-16 path. It compares each reconstructed conditional probability with both collectors' saved values and prints the counts and maxima. If every decision on those plies matches the fast collector at `1e-6`, it runs the existing first-minibatch check, disposable Adam update, reload and short handoff fixture, and projects the two-pass budget using job 2450's recorded collection time. Results go to `runs/benchmarks/search-ppo-outliers-JOBID/audit.json` and `slurm-ppo-outliers-JOBID.out`. The report keeps the cross-collector comparison and the fast trainer replay results separate.
+
+## Measure training time on the saved games
+
+Job 2457 replayed all 72 affected plies at the frozen weights. Across 23,790 decisions on those plies, all 171 previously flagged decisions exceeded the fast collector's `1e-6` ratio tolerance. The largest deviation was `4.395e-6`. The reference collector matched replay within `1.78e-15`. Job 2457 exited before its optimizer step.
+
+From the cluster checkout, submit `sbatch jobs/b200/time-search-ppo.sbatch` to time one disposable production Adam step on job 2450's saved first minibatch. Job 2455 already checked this minibatch at the training tolerance. The timing job reads the saved journals and writes its checkpoint under `runs/benchmarks/search-ppo-time-JOBID/training/`. It prints the timings and budget to `slurm-ppo-time-JOBID.out` and saves them in `runs/benchmarks/search-ppo-time-JOBID/timing.json`. The separate acceptance report records collector parity.
 
 ## Set the training volume
 

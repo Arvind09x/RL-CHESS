@@ -94,19 +94,24 @@ def slurm_allocation():
                 process_affinity=sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None)
 
 
-def measure_training(output, game_dir, collection, path, sha, device, report):
-    """Time the frozen replay, disposable first update, checkpoint reload and handoff."""
+def measure_training(output, game_dir, collection, path, sha, device, report, *, timing_only=False):
+    """Time a production update. Acceptance also verifies frozen replay, reload and handoff."""
     cpu_fixture = device == "cpu"
     started = perf_counter()
     games = open_games(game_dir, collection, sha)
+    if any(games[g["game_id"]].identity != g["trace_sha256"] for g in collection["games"]):
+        raise ValueError("a saved game differs from its collection report")
+    if sum(len(game.traces) for game in games.values()) != collection["total_real_moves"]:
+        raise ValueError("saved move count differs from its collection report")
     checkpoint = load_inference(path, device=device)
     reopen_seconds = perf_counter() - started
     settings = TrainSettings()
-    verify = report["frozen_replay"] = {}
-    train_batch(output / "verify", games, checkpoint, sha, settings, verify_first=verify, retain=True)
-    verify["passed"] = summarize(verify)
-    if not verify["passed"] or (not cpu_fixture and verify["decisions"] != 4717):
-        raise ValueError("frozen first-minibatch parity failed")
+    if not timing_only:
+        verify = report["frozen_replay"] = {}
+        train_batch(output / "verify", games, checkpoint, sha, settings, verify_first=verify, retain=True)
+        verify["passed"] = summarize(verify)
+        if not verify["passed"] or (not cpu_fixture and verify["decisions"] != 4717):
+            raise ValueError("frozen first-minibatch parity failed")
     train = output / "training"
     if not cpu_fixture:
         torch.cuda.synchronize()
@@ -115,15 +120,32 @@ def measure_training(output, game_dir, collection, path, sha, device, report):
     trained, updated = train_batch(train, games, checkpoint, sha, settings, stop_after_updates=1, retain=True)
     elapsed = perf_counter() - started
     timing = _read(train / "timing-000001.json")
-    report["update"] = dict(**timing, preparation_and_checkpoint_inclusive_seconds=elapsed,
+    step = _read(train / "update-000001.json")
+    report["update"] = dict(**timing, moves=step["moves"], decisions=step["decisions"],
+                            max_abs_ratio_deviation=step["max_abs_ratio_deviation"],
+                            preparation_and_checkpoint_inclusive_seconds=elapsed,
                             peak_gpu_bytes=(None if cpu_fixture else torch.cuda.max_memory_allocated()))
+    if not cpu_fixture:
+        steps = 2 * math.ceil(collection["total_real_moves"] / settings.batch_size)
+        # Include measured per-step publication cost and charge pool setup once.
+        step_seconds = timing["minibatch_seconds"] + timing["checkpoint_seconds"]
+        training_seconds = reopen_seconds + elapsed + (steps - 1) * step_seconds
+        seconds = collection["including_model_load_seconds"] + training_seconds
+        count = len(games)
+        rollouts_per_day = math.floor(86400 / seconds)
+        report["budget"] = dict(steps=steps, reopen_seconds=reopen_seconds, estimated_two_pass_seconds=training_seconds,
+                                estimated_cycle_seconds=seconds, games_per_gpu_hour=count * 3600 / seconds,
+                                whole_24_game_rollouts_per_day=rollouts_per_day,
+                                recommended_games_per_24_gpu_hours=count * rollouts_per_day)
+    if timing_only:
+        return
     reloaded = load_inference(updated, device=device)
     loaded_state = reloaded.model.state_dict()
     if not all(torch.equal(p, loaded_state[k]) for k, p in trained.state_dict().items()):
         raise ValueError("checkpoint reload differs from trained model")
     restored = restore_training(updated, expected_config=reloaded.config, expected_provenance=reloaded.provenance,
                                 expected_ppo_batch=reloaded.provenance["trace_batch_sha256"])
-    if restored.progress.step != 1 or _read(train / "update-000001.json")["move_indices"] != [
+    if restored.progress.step != 1 or step["move_indices"] != [
             m["pool_index"] for m in verify["moves"]]:
         raise ValueError("unexpected restored optimizer or first minibatch")
     before = load_inference(path)
@@ -136,19 +158,36 @@ def measure_training(output, game_dir, collection, path, sha, device, report):
     next_plan = fast_plan(updated, _sha256(updated), device)
     probe = collect_fast(output / "next-rollout", next_plan, game_list(1, fixture=True), beta=BETA)
     report["next_rollout"] = dict(checkpoint=next_plan["checkpoint"], games=probe["games"])
-    moves = collection["total_real_moves"]
-    steps = 2 * math.ceil(moves / 16)
-    # Include measured per-step publication cost; pool setup is timed once.
-    step_io = timing["checkpoint_seconds"]
-    training_seconds = reopen_seconds + elapsed + (steps - 1) * (timing["minibatch_seconds"] + step_io)
-    seconds = collection["including_model_load_seconds"] + training_seconds
-    if cpu_fixture:
-        return
-    rollouts_per_day = math.floor(86400 / seconds)
-    report["budget"] = dict(steps=steps, reopen_seconds=reopen_seconds, estimated_two_pass_seconds=training_seconds,
-                            estimated_cycle_seconds=seconds, games_per_gpu_hour=24 * 3600 / seconds,
-                            whole_24_game_rollouts_per_day=rollouts_per_day,
-                            recommended_games_per_24_gpu_hours=24 * rollouts_per_day)
+
+
+def time_saved(source, output, cpu_fixture=False):
+    device = "cpu" if cpu_fixture else "cuda:0"
+    configure(device, threads=1)
+    original = json.loads((source / "acceptance.json").read_bytes())
+    collection = original["collection"]
+    sha, relative = PIN.read_text().split()
+    path = ROOT / relative
+    if _sha256(path) != sha or original["plan"]["checkpoint"]["sha256"] != sha:
+        raise ValueError("saved collection and pinned checkpoint must agree")
+    if len({g["game_id"] for g in collection["games"]}) != 24 or len(collection["games"]) != 24:
+        raise ValueError("timing requires the saved 24-game workload")
+    if not cpu_fixture:
+        gpu = original["hardware"]["gpu"]
+        props = torch.cuda.get_device_properties(0)
+        if props.name != gpu["name"] or props.total_memory != gpu["total_memory"]:
+            raise ValueError("timing requires the collection GPU profile")
+    output.mkdir(parents=True, exist_ok=False)
+    report = dict(mode="timing_only", collection_source=str(source), checkpoint_sha256=sha,
+                  device=device, source_sha256=source_identity()["sha256"], allocation=slurm_allocation(),
+                  collection_seconds=collection["including_model_load_seconds"])
+    try:
+        measure_training(output, source / "games", collection, path, sha, device, report, timing_only=True)
+        print(json.dumps(report, indent=2), flush=True)
+    except Exception as exc:
+        report["error"] = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        write_json(output / "timing.json", report)
 
 
 def benchmark(output, cpu_fixture=False):
@@ -227,5 +266,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cpu-fixture", action="store_true", help="verify against the saved short CPU games")
+    parser.add_argument("--time-saved", type=Path, metavar="COLLECTION", help="time one optimizer step on saved games")
     args = parser.parse_args()
-    benchmark(args.output, args.cpu_fixture)
+    if args.time_saved is not None:
+        time_saved(args.time_saved, args.output, args.cpu_fixture)
+    else:
+        benchmark(args.output, args.cpu_fixture)

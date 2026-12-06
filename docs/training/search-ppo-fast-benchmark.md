@@ -46,6 +46,12 @@ cat runs/benchmarks/search-ppo-fast-JOBID/acceptance.json
 
 `frozen_replay` records every move's traversal count, reconstructed root vector agreement, forward shape, decision count and largest ratio error. The first 16 shuffled moves must pass all 4,717 likelihood checks at absolute tolerance `1e-6`. `update` measures that same minibatch through an actual Adam step. Replay and backward use CUDA events. The whole-minibatch timer includes diagnostics, gradient checks and Adam. Checkpoint publication and peak allocated GPU bytes are reported separately. The job reloads model and optimizer, checks weight tensors and Adam progress, then completes a short rule-ending game using the updated checkpoint. This disposable handoff uses the engineering weights.
 
+## Diagnose a trace digest mismatch
+
+To inspect job 2450's recorded games against job 2447, run `sbatch jobs/b200/audit-search-ppo.sbatch 2450`. The job reads the original journals, verifies their hashes, and compares the played moves, outcomes, root values, visit counts, ordered decisions, expansion flags and terminal reasons exactly. For structurally identical moves it counts every conditional probability difference and records the largest absolute ratio deviation. When those other fields match across all games, it also runs the production trainer's frozen first-minibatch check on the fast collector's own traces, at the original `1e-6` ratio tolerance.
+
+The audit writes `runs/benchmarks/search-ppo-audit-JOBID/audit.json` and prints its summary to `slurm-ppo-audit-JOBID.out`. It performs no collection or optimizer step. The original acceptance report retains its exact-digest result.
+
 ## Set the training volume
 
 For the reference lengths, each PPO pass takes 215 optimizer steps, including its smaller final minibatch. The projection charges 430 steps, using the measured batch-16 update and checkpoint-publication times. It includes collection, reopening the games and preparing the pooled training batch. It prices the two partial minibatches as full batches. One timed minibatch supplies the estimate, so game lengths and replay depths in later P rollouts will affect realized cost. The 17.15 s historical measurement used eight leaves per forward.

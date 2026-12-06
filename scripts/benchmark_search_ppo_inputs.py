@@ -66,12 +66,12 @@ def compare_inputs(parameter, positions, repeats=15):
     return stats
 
 
-def frozen_replay(directory, source_dir, games, checkpoint, sha):
+def frozen_replay(directory, source_dir, games, checkpoint, sha, *, retain=False):
     loaded = {g["game_id"]: load_completed_game(source_dir / g["game_id"], sha, checkpoint.checkpoint_id)
               for g in games}
     report = dict(ratio_atol=RATIO_ATOL)
     try:
-        train_batch(directory, loaded, checkpoint, sha, TrainSettings(), verify_first=report)
+        train_batch(directory, loaded, checkpoint, sha, TrainSettings(), verify_first=report, retain=retain)
     except Exception as exc:
         report["error"] = f"{type(exc).__name__}: {exc}"
     report["passed"] = summarize(report)

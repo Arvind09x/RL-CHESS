@@ -12,7 +12,8 @@
 source jobs/b200/common.sh
 export PYTHONPATH="$PWD/src:$PWD"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-source_job=${1:?supply the completed collection job ID}
+# Slurm Guard accepts just the script path. Job 2450 holds the saved collection.
+source_job=${1:-2450}
 assert_gpu
 "$PY" -u scripts/audit_search_ppo_traces.py \
   --source "runs/benchmarks/search-ppo-fast-${source_job}" \

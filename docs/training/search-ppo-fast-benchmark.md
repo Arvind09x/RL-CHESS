@@ -48,7 +48,7 @@ cat runs/benchmarks/search-ppo-fast-JOBID/acceptance.json
 
 ## Diagnose a trace digest mismatch
 
-To inspect job 2450's recorded games against job 2447, run `sbatch jobs/b200/audit-search-ppo.sbatch 2450`. The job reads the original journals, verifies their hashes, and compares the played moves, outcomes, root values, visit counts, ordered decisions, expansion flags and terminal reasons exactly. For structurally identical moves it counts every conditional probability difference and records the largest absolute ratio deviation. When those other fields match across all games, it also runs the production trainer's frozen first-minibatch check on the fast collector's own traces, at the original `1e-6` ratio tolerance.
+To inspect job 2450's recorded games against job 2447, run `sbatch jobs/b200/audit-search-ppo.sbatch`. The script defaults to collection 2450 so the cluster wrapper needs only the script path. The job reads the original journals, verifies their hashes, and compares the played moves, outcomes, root values, visit counts, ordered decisions, expansion flags and terminal reasons exactly. For structurally identical moves it counts every conditional probability difference and records the largest absolute ratio deviation. When those other fields match across all games, it also runs the production trainer's frozen first-minibatch check on the fast collector's own traces, at the original `1e-6` ratio tolerance.
 
 The audit writes `runs/benchmarks/search-ppo-audit-JOBID/audit.json` and prints its summary to `slurm-ppo-audit-JOBID.out`. It performs no collection or optimizer step. The original acceptance report retains its exact-digest result.
 

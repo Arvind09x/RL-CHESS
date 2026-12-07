@@ -355,6 +355,30 @@ def test_ppo_plan_reload_and_paired_smoke(world, runtime, monkeypatch, tmp_path)
     assert report["summary"]["complete_pair_score"] == .5
     assert report["summary"]["paired_uncertainty"]["interval"] == [.5, .5]
 
+    # Replay the rollout-20 subset from the store, and play only the two earlier checkpoints.
+    from scripts.diagnose_ppo_rollouts import diagnose
+
+    shutil.copy2(ROOT / "scripts/diagnose_ppo_rollouts.py", root / "scripts")
+    for number, spec in zip((5, 10), world["spec"]["candidates"], strict=True):
+        early = boundary.parents[1] / f"rollout-{number:04d}"
+        (early / "training").mkdir(parents=True)
+        shutil.copyfile(root / spec["path"], early / "training" / update.name)
+        _write(early / "trained.json", dict(checkpoint=update.name, sha256=spec["sha256"]))
+    comparison = diagnose(root, tmp_path, p["match_id"], pairs=1)
+    assert comparison["common_complete_openings"] == p["opening_ids"][:1]
+    assert set(comparison["results"]) == {"rollout-0005", "rollout-0010", "rollout-0020"}
+    for row in comparison["results"].values():
+        assert row["wdl"] == dict(win=0, draw=2, loss=0)
+        assert row["common_pair_score"] == .5 and row["paired_95pct_interval"] is None
+    for number, spec in zip((5, 10), world["spec"]["candidates"], strict=True):
+        early = M.load_plan(tmp_path / f"ppo-P-vs-rollout-{number:04d}-beta0.2-first1", root)
+        assert early["players"][1]["sha256"] == spec["sha256"]
+        assert [g["game_seed"] for g in early["schedule"]] == [g["game_seed"] for g in p["schedule"][:2]]
+        assert early["settings"] == p["settings"]
+    assert diagnose(root, tmp_path, p["match_id"], pairs=1) == comparison
+    assert records(tmp_path, p["match_id"]) == before
+
+
 def test_plan_freezes_pairing_settings_and_refuses_changes(world, runtime):
     matches = setup_matches(world, "plans")
     mix = plan(world, matches, runtime)

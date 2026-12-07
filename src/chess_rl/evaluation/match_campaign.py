@@ -844,16 +844,18 @@ def load_selection(path):
     return read_sealed(path, SELECTION_SCHEMA)
 
 
-def ppo_match_checkpoints(root):
+def ppo_match_checkpoints(root, rollout_number=20):
     """Resolve the rollout's published update and pin the exact record used to identify it."""
     from chess_rl.selfplay import _read
     from chess_rl.training.checkpoints import load_inference
 
-    trained = _read(root / PPO_BOUNDARY)
+    rollout_name = f"rollout-{rollout_number:04d}"
+    boundary = PPO_BOUNDARY.parents[1] / rollout_name / "trained.json"
+    trained = _read(root / boundary)
     name = trained["checkpoint"]
     if not isinstance(name, str) or Path(name).name != name or name in ("", ".."):
         raise ValueError("trained.json must name a checkpoint file inside training/")
-    update = PPO_BOUNDARY.parent / "training" / name
+    update = boundary.parent / "training" / name
 
     def checked(spec):
         path = root / spec["path"]
@@ -862,9 +864,9 @@ def ppo_match_checkpoints(root):
         return dict(spec, checkpoint_id=load_inference(path).checkpoint_id)
 
     p = checked(dict(ROUND1_CANDIDATES["P"], name="P", kind="pretrained-P"))
-    rollout = checked(dict(name="rollout-0020", path=str(update), sha256=trained["sha256"],
+    rollout = checked(dict(name=rollout_name, path=str(update), sha256=trained["sha256"],
                            kind="rl-R", eligibility="report-only", recipe="ppo"))
-    return p, rollout, dict(path=str(PPO_BOUNDARY), content_sha256=digest(trained))
+    return p, rollout, dict(path=str(boundary), content_sha256=digest(trained))
 
 
 def ppo_execution(mode, workers):
@@ -1152,7 +1154,7 @@ def publish(path, job, plan, record, timing, runtime):
         db.execute("INSERT INTO games VALUES (?, ?, ?)", (job["game_id"], payload, digest(value)))
 
 
-def read_results(path, plan):
+def read_results(path, plan, *, game_ids=None):
     path = Path(path)
     if not path.exists():
         return {}
@@ -1160,7 +1162,11 @@ def read_results(path, plan):
         saved = db.execute("SELECT value FROM metadata WHERE key='plan'").fetchone()
         if saved is None or json.loads(saved[0]) != snapshot(plan):
             raise ValueError("result store belongs to a different frozen plan")
-        rows = db.execute("SELECT game_id, payload, sha256 FROM games ORDER BY game_id").fetchall()
+        query = "SELECT game_id, payload, sha256 FROM games"
+        params = () if game_ids is None else tuple(game_ids)
+        if game_ids is not None:
+            query += " WHERE game_id IN (" + ",".join("?" for _ in params) + ")"
+        rows = db.execute(query + " ORDER BY game_id", params).fetchall()
     scheduled = {j["game_id"]: j for j in plan["schedule"]}
     values = {}
     for game_id, payload, checksum in rows:

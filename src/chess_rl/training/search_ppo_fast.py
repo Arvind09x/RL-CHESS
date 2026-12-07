@@ -5,18 +5,11 @@ import hashlib
 from multiprocessing import get_context
 from multiprocessing.connection import wait
 from time import monotonic
-from types import SimpleNamespace
 import traceback
 
-import numpy as np
-import torch
-
-from chess_rl.adapter import Evaluation, make_state
-from chess_rl.contracts import FEATURE_SHAPE, MOVE_COUNT
-from chess_rl.model.relative import RelativeQKV
+from chess_rl.adapter import make_state
 from chess_rl.runtime import configure
-from chess_rl.search.puct import EncodedLeafEvaluator
-from chess_rl.search.real_evaluator import FixedInputBuffers
+from chess_rl.search.shared_inference import FrozenOwner as _FrozenOwner, LeafSlot as _Slot, decode_leaf, leaf_storage
 from chess_rl.selfplay import _read
 from chess_rl.selfplay_execution import Execution, session_runtime
 from chess_rl.training.checkpoints import load_inference
@@ -32,30 +25,6 @@ def journal_collector(settings_files):
     if len(versions) > 1 or versions - {LEGACY_COLLECTOR, CURRENT_COLLECTOR}:
         raise ValueError(f"incompatible saved collector versions: {sorted(versions)}")
     return next(iter(versions), CURRENT_COLLECTOR)
-
-
-def decode_leaf(row):
-    wdl = row[MOVE_COUNT:]
-    # Evaluation owns a copy, so the inference slot can reuse this row.
-    return Evaluation(row[:MOVE_COUNT], wdl, float(wdl[0] - wdl[2]))
-
-
-class _Slot(EncodedLeafEvaluator):
-    """One writer on each side. A reply transfers the output row to the worker."""
-    def __init__(self, pipe, storage, checkpoint_id):
-        self.pipe = pipe
-        self.features = np.frombuffer(storage[0], np.float32).reshape(FEATURE_SHAPE)
-        self.mask = np.frombuffer(storage[1], np.bool_)
-        self.output = np.frombuffer(storage[2], np.float32)
-        self.checkpoint = SimpleNamespace(checkpoint_id=checkpoint_id)
-
-    def evaluate_encoded(self, features, mask):
-        self.features[:] = features
-        self.mask[:] = mask
-        self.pipe.send(("leaf", monotonic()))
-        if self.pipe.recv() != "ready":
-            raise RuntimeError("unexpected inference reply")
-        return decode_leaf(self.output)
 
 
 def _worker(slots, directory, sha, checkpoint_id, settings, beta, sample_plies, stop_at):
@@ -85,35 +54,6 @@ def _worker(slots, directory, sha, checkpoint_id, settings, beta, sample_plies, 
 
     with ThreadPoolExecutor(max_workers=len(slots)) as pool:
         list(pool.map(play, slots))
-
-
-class _FrozenOwner:
-    def __init__(self, checkpoint, size):
-        # Forward is already inference-only. Preserve the reference parameter flags:
-        # PyTorch consults them when dispatching the strided promotion projection.
-        self.model = checkpoint.model.eval()
-        for module in self.model.modules():
-            if isinstance(module, RelativeQKV):
-                module.requires_grad_(False)
-                module.freeze_expansions()
-        self.inputs = FixedInputBuffers(next(self.model.parameters()), size)
-        self.output = torch.empty(size, MOVE_COUNT + 3, dtype=torch.float32)
-        self.device_output = self.output.to(next(self.model.parameters()))
-
-    @torch.inference_mode()
-    def forward(self, rows):
-        features, masks = self.inputs.prepare_encoded(rows, len(rows))
-        logits, wdl = self.model(features)
-        if logits.shape != masks.shape or wdl.shape != (len(masks), 3):
-            raise ValueError("unexpected frozen model output shape")
-        logp = torch.log_softmax(logits.masked_fill(~masks, -torch.inf), dim=1)
-        valid = (torch.isfinite(logits).all() & torch.isfinite(wdl).all()
-                 & masks.any(dim=1).all() & (torch.isfinite(logp) | ~masks).all())
-        if not bool(valid):
-            raise ValueError("invalid frozen network logits or legal support")
-        torch.cat((logp.exp(), wdl.softmax(dim=1)), dim=1, out=self.device_output)
-        self.output.copy_(self.device_output)
-        return self.output.numpy()
 
 
 def collect_fast(directory, plan, jobs, *, beta, sample_plies=None, stop_at=None):
@@ -146,8 +86,7 @@ def collect_fast(directory, plan, jobs, *, beta, sample_plies=None, stop_at=None
             group = []
             for i in range(first, min(slots, first + execution.games_per_worker)):
                 parent, child = ctx.Pipe()
-                storage = (ctx.RawArray("f", int(np.prod(FEATURE_SHAPE))), ctx.RawArray("B", MOVE_COUNT),
-                           ctx.RawArray("f", MOVE_COUNT + 3))
+                storage = leaf_storage(ctx)
                 active[parent] = _Slot(parent, storage, checkpoint.checkpoint_id)
                 group.append((child, storage, jobs[i::slots]))
             process = ctx.Process(target=_worker, args=(group, directory, sha, checkpoint.checkpoint_id,

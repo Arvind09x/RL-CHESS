@@ -12,7 +12,7 @@ import numpy as np
 
 from chess_rl.adapter import ChessState, apply_move, move_to_id, terminal_result
 from chess_rl.search.game import SearchAttempt
-from chess_rl.search.puct import Evaluator, Node, SearchConfig, select_edge, softmax_puct_selector, validate_beta
+from chess_rl.search.puct import EncodedLeafEvaluator, Evaluator, Node, SearchConfig, select_edge, softmax_puct_selector, validate_beta
 from chess_rl.search.runner import SearchFailure, search
 
 
@@ -127,11 +127,13 @@ class SearchPlayer:
     evaluator: Evaluator
     settings: SearchSettings = SearchSettings()
     checkpoint: Checkpoint | None = None
+    trace_root_choices: bool = False
 
     def __post_init__(self):
         text_id(self.player_id, "player_id")
         text_id(self.evaluator_id, "evaluator_id")
-        if self.role not in ("P", "R", "fixture", "supervised-candidate", "untrained") or not callable(self.evaluator):
+        if self.role not in ("P", "R", "fixture", "supervised-candidate", "untrained") or not (
+                callable(self.evaluator) or isinstance(self.evaluator, EncodedLeafEvaluator)):
             raise ValueError("Explicit role and callable evaluator required")
         if not isinstance(self.settings, SearchSettings):
             raise ValueError("settings must be SearchSettings")
@@ -165,6 +167,15 @@ class SearchPlayer:
             selector = select_edge
             if self.settings.beta is not None:
                 selector = softmax_puct_selector(self.settings.beta, np.random.default_rng(seed))
+            if self.trace_root_choices:
+                root_choices = []
+                choose_edge = selector
+
+                def selector(node, config):
+                    edge = choose_edge(node, config)
+                    if node is root:
+                        root_choices.append(edge.move_id)
+                    return edge
             result = search(root, self.settings.simulation_budget, config=self.settings.config,
                             evaluator=self.evaluator, exploration=None, selector=selector)
         except (Exception, KeyboardInterrupt, SystemExit) as exc:
@@ -173,7 +184,10 @@ class SearchPlayer:
                 exc, (KeyboardInterrupt, SystemExit)) else "failed", error=exc)) from exc
         if result.move_id is None or result.completed_simulations != self.settings.simulation_budget:
             raise DecisionFailure(RuntimeError("Incomplete nonterminal search"), details("failed", result))
-        return Decision(result.move_id, details("completed", result))
+        completed = details("completed", result)
+        if self.trace_root_choices:
+            completed["root_choices"] = root_choices
+        return Decision(result.move_id, completed)
 
 
 @dataclass(frozen=True)

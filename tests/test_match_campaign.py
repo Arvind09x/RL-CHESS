@@ -799,3 +799,93 @@ def test_head_to_head_between_candidates_is_report_only(world, runtime):
     assert report["note"] == M.HEAD_TO_HEAD_RULE and report["summary"]["left_player_id"] == "R1-mix"
     with pytest.raises(ValueError, match="no validation match planned"):
         M.select(matches, world["root"], candidates_path=matches / "candidates.json", log=lambda _: None)
+
+
+def test_batched_ppo_preflight_and_resume(world, runtime, tmp_path, monkeypatch):
+    from scripts.benchmark_ppo_match import compare, measure, preflight, variant
+    from chess_rl.selfplay import _write
+
+    root = world["root"]
+    monkeypatch.setitem(M.ROUND1_CANDIDATES, "P", world["spec"]["P"])
+    boundary = root / M.PPO_BOUNDARY
+    candidate = world["spec"]["candidates"][0]
+    update = boundary.parent / "training" / "match-test.pt"
+    update.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(root / candidate["path"], update)
+    _write(boundary, dict(checkpoint=update.name, sha256=candidate["sha256"]), replace=True)
+    validation = tuple(Opening(f"near-draw-{i}", f"7k/8/8/8/8/8/8/{rank} {turn} - - 98 51",
+                               (), False, "fixture")
+                       for i, (rank, turn) in enumerate((rank, turn) for rank in
+                           ("KR6", "K1R5", "K2R4", "K3R3", "K4R2", "K5R1") for turn in ("w", "b")))
+    sets = OpeningSets("fixture", validation, (Opening.from_state("test", make_state(), source="fixture"),))
+    rows = {split: [dict(split=split, rule_position=o.rule_key()) for o in getattr(sets, split)]
+            for split in ("validation", "test")}
+    M.publish_once(tmp_path / "openings.json", M.sealed(dict(schema=M.OPENINGS_SCHEMA, sets=sets.to_dict(),
+                   registry_rows=rows, smoke=dict(openings=[]))))
+    parent = plan(world, tmp_path, runtime, kind="ppo", candidate=None, simulations=128, beta=.20,
+                  count=12, workers=5, batched=True)
+    result = preflight(tmp_path, root, parent, "fixture")
+    assert result["decisions"] == 16 and result["preserved_games"] == 1
+    assert result["ordered_root_choices_checked"] and len(result["player_colors"]) == 4
+    directory = next(tmp_path.glob("*-preflight-batched"))
+    assert M.run(directory, root)["pending_games"] == 0
+    assert M.match_report(directory, root)["summary"]["complete_pairs"] == 4
+    assert not (tmp_path / parent["match_id"] / "results.sqlite3").exists()
+    baseline, batched = [variant(tmp_path, parent, "timed", mode, 12, 2) for mode in ("baseline", "batched")]
+    baseline_metrics = measure(baseline, root, None)
+    batched_metrics = measure(batched, root, None)
+    assert compare(root, baseline, batched)["decisions"] == 48
+    for metrics in (baseline_metrics, batched_metrics):
+        assert metrics["games"] == 24 and metrics["total_played_plies"] == 48
+        assert metrics["played_plies_per_second"] == 48 / metrics["wall_seconds"]
+        assert metrics["peak_sampled_slice_bytes"] is None
+    assert all(h["mean"] == 1 for h in baseline_metrics["batch_fill_by_sha"].values())
+    assert all(1 < h["mean"] <= 16 for h in batched_metrics["batch_fill_by_sha"].values())
+    with pytest.raises(ValueError, match="fresh store"):
+        measure(batched, root, None)
+
+    # A different traversal order can leave the final visit vector and move intact.
+    # Alter only the comparison input and exercise the saved first-divergence replay.
+    from scripts import benchmark_ppo_match as bench
+    signature = bench.decision_signature
+    calls = 0
+
+    def perturb_one(attempt):
+        nonlocal calls
+        calls += 1
+        value = signature(attempt)
+        if calls == 2:
+            order = list(value["root_choices"])
+            i = next(i for i, move in enumerate(order) if move != order[0])
+            order[0], order[i] = order[i], order[0]
+            value["root_choices"] = order
+        return value
+
+    monkeypatch.setattr(bench, "decision_signature", perturb_one)
+    with pytest.raises(ValueError, match="first divergence"):
+        compare(root, next(tmp_path.glob("*-preflight-baseline")), directory)
+    diagnosis = json.loads((directory / "first-divergence.json").read_text())
+    assert diagnosis["first_different_traversal"] == 1
+    assert diagnosis["replay"]["serial"]["root_choices"] == diagnosis["baseline"]["root_choices"]
+
+
+def test_benchmark_memory_uses_visible_slice_uuid(monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+    from scripts.benchmark_ppo_match import SliceMemory
+
+    identifier = bytes(range(16))
+    cuda = SimpleNamespace(cuInit=lambda flags: 0,
+        cuDeviceGetCount=lambda p: setattr(p._obj, "value", 1) or 0,
+        cuDeviceGet=lambda dev, index: setattr(dev._obj, "value", index) or 0,
+        cuDeviceGetUuid_v2=lambda raw, dev: ctypes.memmove(raw, identifier, 16) and 0)
+    requested = []
+    nvml = SimpleNamespace(nvmlInit_v2=lambda: 0,
+        nvmlDeviceGetHandleByUUID=lambda name, p: requested.append(name) or 0,
+        nvmlDeviceGetMemoryInfo=lambda handle, p: p._obj.__setitem__(slice(None), (20, 7, 13)) or 0)
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: nvml if "ml." in name else cuda)
+    memory = SliceMemory()
+    assert requested == [b"MIG-00010203-0405-0607-0809-0a0b0c0d0e0f"]
+    assert memory.used() == 13 and memory.unavailable is None
+    nvml.nvmlDeviceGetMemoryInfo = lambda handle, p: 4
+    assert "unavailable" in SliceMemory().unavailable

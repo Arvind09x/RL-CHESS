@@ -54,6 +54,7 @@ def main():
                       help="sample traversal edges from softmax(PUCT score / beta); default: deterministic PUCT")
     plan.add_argument("--stockfish", type=Path, help="Stockfish rungs: the pinned executable (full sha256 is checked)")
     plan.add_argument("--device", choices=("cpu", "cuda:0"), required=True)
+    plan.add_argument("--batched", action="store_true", help="PPO beta .20: share one inference owner across 24 games")
     plan.add_argument("--workers", type=int, required=True)
     for name in ("run", "status", "report"):
         command = commands.add_parser(name)
@@ -79,7 +80,7 @@ def main():
         result = M.create_plan(matches, root=root, kind=args.kind, candidate=args.candidate, opponent=args.opponent,
                                openings_path=openings_path, candidates_path=candidates_path, device=args.device,
                                workers=args.workers, selection_path=paths["selection"],
-                               stockfish=args.stockfish, beta=args.beta,
+                               stockfish=args.stockfish, beta=args.beta, batched=args.batched,
                                simulations=(M.POLICY_SIMULATIONS if args.kind == "policy" or args.no_search
                                             else M.SIMULATIONS))
         result = {k: v for k, v in result.items() if k not in ("schedule", "openings", "sources")}

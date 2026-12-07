@@ -21,7 +21,7 @@ the smoke report shows only statuses, lengths and timing.
 """
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -790,11 +790,12 @@ def _unavailable(states):
     raise RuntimeError("plan-time player identity only; no evaluation")
 
 
-def search_player(spec, root, settings, evaluator=_unavailable):
+def search_player(spec, root, settings, evaluator=_unavailable, *, trace_root_choices=False):
     checkpoint = Checkpoint(spec["checkpoint_id"], str((Path(root) / spec["path"]).resolve()),
                             spec["sha256"], spec["kind"])
     role = "P" if spec["kind"] == "pretrained-P" else "R"
-    return SearchPlayer(spec["name"], role, f"real-evaluator:{spec['sha256']}", evaluator, settings, checkpoint)
+    return SearchPlayer(spec["name"], role, f"real-evaluator:{spec['sha256']}", evaluator, settings, checkpoint,
+                        trace_root_choices=trace_root_choices)
 
 
 def opponent_player(name, pin=None):
@@ -812,11 +813,12 @@ def opponent_player(name, pin=None):
 # Plans.
 
 def jobs(plan):
+    seed_match_id = plan.get("seed_match_id", plan["match_id"])
     for raw in plan["openings"]:
         pair_id = f"{plan['match_id']}:{raw['opening_id']}"
         for leg in (0, 1):
             yield dict(game_id=f"{raw['opening_id']}:leg{leg}", pair_id=pair_id, leg=leg,
-                       game_seed=int(digest([plan["match_id"], plan["seed"], raw["opening_id"], leg])[:16], 16),
+                       game_seed=int(digest([seed_match_id, plan["seed"], raw["opening_id"], leg])[:16], 16),
                        opening=raw)
 
 
@@ -865,14 +867,28 @@ def ppo_match_checkpoints(root):
     return p, rollout, dict(path=str(PPO_BOUNDARY), content_sha256=digest(trained))
 
 
+def ppo_execution(mode, workers):
+    if mode == "baseline":
+        return dict(mode=mode, search_processes=workers, active_games=workers, batch_size=1,
+                    inference_owners=workers, implementation="per-worker-serial-v1")
+    if mode == "batched":
+        return dict(mode=mode, search_processes=workers, active_games=24, batch_size=16,
+                    inference_owners=1, implementation="sha-routed-shared-leaves-v1",
+                    padding="standard-start-fixed-shape-v1", flush="full-all-waiting-or-deadline",
+                    max_wait_ms=20, timeout_seconds=120)
+    raise ValueError("unsupported PPO execution mode")
+
+
 def create_plan(matches_root, *, root, kind, candidate=None, opponent=None, openings_path, candidates_path,
                 device, workers, simulations=SIMULATIONS, ply_cap=PLY_CAP, protocol="production",
-                selection_path=None, stockfish=None, count=None, runtime=None, beta=None, log=print):
+                selection_path=None, stockfish=None, count=None, runtime=None, beta=None, batched=False, log=print):
     """Freeze one match. Validation: P vs a frozen candidate on all validation openings. Smoke: P vs a
     candidate on the two smoke openings. Test and rung: the selected R only (final selection required)."""
     matches_root, root = Path(matches_root), Path(root).resolve()
     if kind not in KINDS:
         raise ValueError(f"unknown match kind {kind!r}")
+    if batched and (kind != "ppo" or beta != .20):
+        raise ValueError("batched validation requires --kind ppo --beta .20")
     _check_protocol(protocol, kind, simulations, ply_cap, workers, count)
     if device not in ("cpu", "cuda:0") or type(workers) is not int or workers < 1:
         raise ValueError("device must be cpu or cuda:0 and workers a positive integer")
@@ -960,6 +976,9 @@ def create_plan(matches_root, *, root, kind, candidate=None, opponent=None, open
     if kind == "test":
         if (matches_root / "test-plan-claim.json").exists() or any(matches_root.glob("test-*/plan.json")):
             raise ValueError("a test plan already exists; the test openings are played once")
+    seed_match_id = match_id
+    if batched:
+        match_id += "-batched"
     directory = matches_root / match_id
     if (directory / "plan.json").exists():
         raise ValueError(f"{directory}/plan.json already exists; plans are never rewritten")
@@ -995,6 +1014,9 @@ def create_plan(matches_root, *, root, kind, candidate=None, opponent=None, open
                                else "scores only for a finished schedule"),
                 selection_file=None if selection is None else identity(selection_path),
                 created_utc=_now())
+    if batched:
+        plan.update(seed_match_id=seed_match_id, seed_algorithm="sha256(seed_match_id,seed,opening_id,leg)-v1",
+                    ppo_execution=ppo_execution("batched", workers))
     if boundary is not None:
         plan["trained_record"] = boundary
     plan["schedule"] = list(jobs(plan))
@@ -1011,6 +1033,10 @@ def load_plan(directory, root, *, check_sources=True):
     """check_sources is enforced for playing and resuming; reading a finished store re-validates every game
     by replay with the current code and reports whether the sources still match."""
     plan = read_sealed(Path(directory) / "plan.json", PLAN_SCHEMA)
+    if "ppo_execution" in plan:
+        if (plan["kind"] != "ppo" or plan["split"] != "validation" or
+                plan["ppo_execution"] != ppo_execution(plan["ppo_execution"]["mode"], plan["workers"])):
+            raise ValueError("unsupported frozen PPO match execution")
     if plan["schedule"] != snapshot(list(jobs(plan))):
         raise ValueError("frozen schedule differs from the plan's openings and seeds")
     if [o["opening_id"] for o in plan["openings"]] != plan["opening_ids"]:
@@ -1177,7 +1203,8 @@ def load_players(plan, root):
                 raise ValueError(f"{entry['path']}: checkpoint changed while loading")
             spec = dict(name=entry["name"], path=entry["path"], sha256=entry["sha256"],
                         checkpoint_id=entry["checkpoint_id"], kind=entry["kind"])
-            player = search_player(spec, root, settings, evaluator)
+            player = search_player(spec, root, settings, evaluator,
+                                   trace_root_choices=plan.get("trace_root_choices", False))
         else:
             player = opponent_player(entry["name"], entry["pin"])
         if snapshot(player.metadata()) != entry["metadata"]:
@@ -1203,8 +1230,7 @@ def initialize_worker(plan, root, database):
     _WORKER = (plan, database, load_players(plan, root), runtime)
 
 
-def execute_job(job):
-    plan, database, players, runtime = _WORKER
+def play_job(job, plan, players):
     left, right = players
     white, black = (left, right) if job["leg"] == 0 else (right, left)
     started_utc, started = _now(), time.monotonic()
@@ -1212,12 +1238,59 @@ def execute_job(job):
                        leg=job["leg"], game_seed=job["game_seed"], ply_cap=plan["ply_cap"])
     timing = dict(elapsed_seconds=time.monotonic() - started, started_utc=started_utc, finished_utc=_now(),
                   plies_played=len(record["moves_uci"]) - len(job["opening"]["moves_uci"]))
+    return record, timing
+
+
+def execute_job(job):
+    plan, database, players, runtime = _WORKER
+    counts = {}
+    if plan.get("ppo_execution", {}).get("mode") == "baseline":
+        def counted(player):
+            sha = player.checkpoint.sha256
+            counts[sha] = 0
+
+            def evaluate(states):
+                counts[sha] += 1
+                return player.evaluator(states)
+            return replace(player, evaluator=evaluate)
+        players = tuple(counted(player) for player in players)
+    record, timing = play_job(job, plan, players)
+    if counts:
+        timing["singleton_forwards"] = counts
+        if plan["device"] == "cuda:0":
+            import torch
+            timing.update(worker_pid=os.getpid(), peak_allocated_bytes=torch.cuda.max_memory_allocated())
     publish(database, job, plan, record, timing, runtime)
     return job["game_id"], record["status"]
 
 
+def log_game(log, game_id, outcome_status):
+    log(json.dumps(dict(event="game", game_id=game_id, status=outcome_status, durable=True, utc=_now())))
+
+
 def pending_jobs(plan, values):
     return [j for j in plan["schedule"] if j["game_id"] not in values]
+
+
+def run_serial(plan, root, database, pending, log):
+    pool = ProcessPoolExecutor(max_workers=min(plan["workers"], len(pending)),
+                               mp_context=multiprocessing.get_context("spawn"),
+                               initializer=initialize_worker,
+                               initargs=(plan, str(root), str(database)))
+    clean = False
+    try:
+        futures = [pool.submit(execute_job, job) for job in pending]
+        for future in as_completed(futures):
+            game_id, outcome_status = future.result()
+            log_game(log, game_id, outcome_status)
+        clean = True
+    finally:
+        if not clean:
+            # Stop at once: a killed worker loses only its uncommitted game, replayed on resume.
+            for process in list((getattr(pool, "_processes", None) or {}).values()):
+                if process.is_alive():
+                    process.kill()
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def run(directory, root, *, log=print):
@@ -1233,36 +1306,28 @@ def run(directory, root, *, log=print):
         log(json.dumps(dict(event="run-start", match_id=plan["match_id"], recorded=len(values),
                             pending=len(pending), workers=plan["workers"], device=plan["device"],
                             host=platform.node(), utc=_now())))
+        fill = None
         try:
             if pending:
                 for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
                              "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
                     os.environ[name] = "1"
-                pool = ProcessPoolExecutor(max_workers=min(plan["workers"], len(pending)),
-                                           mp_context=multiprocessing.get_context("spawn"),
-                                           initializer=initialize_worker,
-                                           initargs=(plan, str(root), str(database)))
-                clean = False
-                try:
-                    futures = [pool.submit(execute_job, job) for job in pending]
-                    for future in as_completed(futures):
-                        game_id, outcome_status = future.result()
-                        log(json.dumps(dict(event="game", game_id=game_id, status=outcome_status, durable=True,
-                                            utc=_now())))
-                    clean = True
-                finally:
-                    if not clean:
-                        # Stop at once: a killed worker loses only its uncommitted game, replayed on resume.
-                        for process in list((getattr(pool, "_processes", None) or {}).values()):
-                            if process.is_alive():
-                                process.kill()
-                    pool.shutdown(wait=True, cancel_futures=True)
+                if plan.get("ppo_execution", {}).get("mode") == "batched":
+                    from . import ppo_batch
+                    fill = ppo_batch.run(plan, root, database, pending, log)
+                else:
+                    run_serial(plan, root, database, pending, log)
         except BaseException as exc:
             with connect(database) as db:
                 db.execute("INSERT INTO events(payload) VALUES (?)", (json.dumps(dict(
                     event="coordinator_stopped", type=type(exc).__name__, message=str(exc), utc=_now())),))
             raise
         result = status(directory, root)
+        if fill is not None:
+            result["session_forward_fill"] = fill
+            if plan["device"] == "cuda:0":
+                import torch
+                result["owner_peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
         log(json.dumps(dict(event="run-end", **result)))
         return result
 
@@ -1305,7 +1370,7 @@ def timing_report(plan, values):
                 seconds_per_game=_quantiles(elapsed), seconds_per_ply=_quantiles(per_ply),
                 pooled_seconds_per_ply=None if not sum(plies) else sum(elapsed) / sum(plies),
                 wall_seconds=span, workers=plan["workers"],
-                concurrent_games=min(plan["workers"], plan["planned_games"]))
+                concurrent_games=min(plan.get("ppo_execution", {}).get("active_games", plan["workers"]), plan["planned_games"]))
 
 
 def project_hours(seconds_per_ply, plies_per_game, games, workers):

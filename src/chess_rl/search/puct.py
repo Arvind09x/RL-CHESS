@@ -181,6 +181,31 @@ def select_edge(node: Node, config: SearchConfig = SearchConfig()) -> Edge:
     return max(node.edges.values(), key=lambda edge: (puct_score(edge, visits, config), -edge.move_id))
 
 
+def validate_beta(beta):
+    if isinstance(beta, bool) or not isinstance(beta, Real) or not isfinite(beta) or beta <= 0:
+        raise ValueError("beta must be finite and positive")
+
+
+def softmax_puct_selector(beta, rng, *, on_choice=None):
+    """Sample legal edges in expansion order. PPO can record each chosen log probability."""
+    validate_beta(beta)
+
+    def sample(node, config):
+        visits = node.parent_visits
+        edges = tuple(node.edges.values())  # expand inserts legal IDs in ascending order.
+        scores = np.array([puct_score(edge, visits, config) for edge in edges])
+        with np.errstate(over="ignore", under="ignore"):
+            logits = (scores - scores.max()) / beta
+            log_probs = logits - np.log(np.exp(logits).sum())
+            index = rng.choice(len(edges), p=np.exp(log_probs))
+        edge = edges[index]
+        if on_choice is not None:
+            on_choice(edge.move_id, float(log_probs[index]))
+        return edge
+
+    return sample
+
+
 @dataclass(frozen=True)
 class PathStep:
     parent: Node

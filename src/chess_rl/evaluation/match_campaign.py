@@ -53,7 +53,8 @@ PLAN_SCHEMA = "match-plan-v1"
 SELECTION_SCHEMA = "match-selection-v1"
 # "policy": the no-search diagnostic (1 simulation = the raw policy's top move); never selection or claims.
 # "head-to-head": two frozen candidates against each other (report-only, never selection or claims).
-KINDS = ("smoke", "validation", "rung", "test", "policy", "head-to-head")
+KINDS = ("smoke", "validation", "rung", "test", "policy", "head-to-head", "ppo")
+PPO_BOUNDARY = Path("runs/train/ppo-1-beta020-tau30/rollout-0020/trained.json")
 FIELDS = ("opening_id", "initial_fen", "moves_uci", "history_complete", "source")
 
 # Frozen evaluation protocol (match-driver plan, decisions 1-8 approved 17 Oct 2026).
@@ -68,7 +69,7 @@ RUNG_PAIRS = 16
 PROVISIONAL_MIN_PAIRS = 48
 FINAL_PAIRS = 64
 SEEDS = dict(smoke=2026101801, validation=2026101802, rung=2026101803, test=2026101804, policy=2026101806,
-             **{"head-to-head": 2026101807})
+             ppo=2026101802, **{"head-to-head": 2026101807})
 BOOTSTRAP = dict(samples=10000, seed=2026101805)
 HEAD_TO_HEAD_RULE = ("head-to-head diagnostic: two frozen round candidates play each other on the 64 validation "
                      "openings with paired colours and identical settings (128 simulations, or 1 = the raw policy's "
@@ -841,9 +842,32 @@ def load_selection(path):
     return read_sealed(path, SELECTION_SCHEMA)
 
 
+def ppo_match_checkpoints(root):
+    """Resolve the rollout's published update and pin the exact record used to identify it."""
+    from chess_rl.selfplay import _read
+    from chess_rl.training.checkpoints import load_inference
+
+    trained = _read(root / PPO_BOUNDARY)
+    name = trained["checkpoint"]
+    if not isinstance(name, str) or Path(name).name != name or name in ("", ".."):
+        raise ValueError("trained.json must name a checkpoint file inside training/")
+    update = PPO_BOUNDARY.parent / "training" / name
+
+    def checked(spec):
+        path = root / spec["path"]
+        if sha_file(path) != spec["sha256"]:
+            raise ValueError(f"{path}: checkpoint bytes differ from the recorded SHA-256")
+        return dict(spec, checkpoint_id=load_inference(path).checkpoint_id)
+
+    p = checked(dict(ROUND1_CANDIDATES["P"], name="P", kind="pretrained-P"))
+    rollout = checked(dict(name="rollout-0020", path=str(update), sha256=trained["sha256"],
+                           kind="rl-R", eligibility="report-only", recipe="ppo"))
+    return p, rollout, dict(path=str(PPO_BOUNDARY), content_sha256=digest(trained))
+
+
 def create_plan(matches_root, *, root, kind, candidate=None, opponent=None, openings_path, candidates_path,
                 device, workers, simulations=SIMULATIONS, ply_cap=PLY_CAP, protocol="production",
-                selection_path=None, stockfish=None, count=None, runtime=None, log=print):
+                selection_path=None, stockfish=None, count=None, runtime=None, beta=None, log=print):
     """Freeze one match. Validation: P vs a frozen candidate on all validation openings. Smoke: P vs a
     candidate on the two smoke openings. Test and rung: the selected R only (final selection required)."""
     matches_root, root = Path(matches_root), Path(root).resolve()
@@ -852,9 +876,21 @@ def create_plan(matches_root, *, root, kind, candidate=None, opponent=None, open
     _check_protocol(protocol, kind, simulations, ply_cap, workers, count)
     if device not in ("cpu", "cuda:0") or type(workers) is not int or workers < 1:
         raise ValueError("device must be cpu or cuda:0 and workers a positive integer")
+    settings = SearchSettings(simulations, beta=beta, explicit_mode=True)
+    if beta is not None and simulations != SIMULATIONS:
+        raise ValueError("stochastic PUCT requires 128 traversals per move")
     openings = load_openings(openings_path)
-    candidates = load_candidates(candidates_path)
-    settings = SearchSettings(simulations)
+    boundary = None
+    if kind == "ppo":
+        if candidate is not None:
+            raise ValueError("the ppo match uses the checkpoint named by rollout-0020/trained.json")
+        p_spec, rollout, boundary = ppo_match_checkpoints(root)
+        candidate = rollout["name"]
+        by_name, candidates_file = {candidate: rollout}, None
+    else:
+        candidates = load_candidates(candidates_path)
+        p_spec = candidates["record"]["P"]
+        by_name, candidates_file = candidates["by_name"], candidates["file"]
     selection = None
     if kind in ("test", "rung"):
         latest = latest_round(matches_root)
@@ -871,12 +907,11 @@ def create_plan(matches_root, *, root, kind, candidate=None, opponent=None, open
         if candidate is not None and candidate != selection["selected"]["name"]:
             raise ValueError(f"a {kind} match plays only the selected candidate {selection['selected']['name']}")
         candidate = selection["selected"]["name"]
-    spec = candidates["by_name"].get(candidate)
+    spec = by_name.get(candidate)
     if spec is None:
         raise ValueError(f"{candidate!r} is not a frozen validation candidate")
     if selection is not None and spec["sha256"] != selection["selected"]["sha256"]:
         raise ValueError("selected checkpoint differs from the frozen candidate")
-    p_spec = candidates["record"]["P"]
     if kind == "smoke":
         selected = openings["smoke"]
         split = "smoke"
@@ -888,6 +923,8 @@ def create_plan(matches_root, *, root, kind, candidate=None, opponent=None, open
             selected = selected[:RUNG_PAIRS]
     if count is not None:
         selected = selected[:count]
+    if kind == "ppo" and protocol == "production" and len(selected) != OPENINGS_PER_SPLIT:
+        raise ValueError("the PPO match requires all 64 validation openings")
     pin = None
     if kind == "rung":
         if opponent not in RUNG_OPPONENTS:
@@ -903,7 +940,7 @@ def create_plan(matches_root, *, root, kind, candidate=None, opponent=None, open
         match_id = f"rung-{candidate}-vs-{opponent}"
         comparison = "fixed-opponent"
     elif kind == "head-to-head":
-        other = candidates["by_name"].get(opponent)
+        other = by_name.get(opponent)
         if other is None or opponent == candidate:
             raise ValueError("a head-to-head match needs a second, different frozen candidate as --opponent")
         left, right = search_player(spec, root, settings), search_player(other, root, settings)
@@ -915,6 +952,8 @@ def create_plan(matches_root, *, root, kind, candidate=None, opponent=None, open
         left, right = search_player(p_spec, root, settings), search_player(spec, root, settings)
         match_id = f"{kind}-P-vs-{candidate}"
         comparison = "P-versus-R"
+    if beta is not None:
+        match_id += f"-beta{float(beta)}"
     for player in (left, right):
         if isinstance(player, SearchPlayer):
             player.checkpoint.verify()
@@ -928,7 +967,7 @@ def create_plan(matches_root, *, root, kind, candidate=None, opponent=None, open
     for side, player in (("left", left), ("right", right)):
         entry = dict(side=side, metadata=snapshot(player.metadata()))
         if isinstance(player, SearchPlayer):
-            s = p_spec if player.role == "P" else candidates["by_name"][player.player_id]
+            s = p_spec if player.role == "P" else by_name[player.player_id]
             entry.update(type="search", name=s["name"], path=s["path"], sha256=s["sha256"],
                          checkpoint_id=s["checkpoint_id"], kind=s["kind"],
                          eligibility=s.get("eligibility", "reference"), recipe=s.get("recipe"))
@@ -939,7 +978,7 @@ def create_plan(matches_root, *, root, kind, candidate=None, opponent=None, open
                 split=split, planned_pairs=len(selected), planned_games=2 * len(selected),
                 opening_ids=[o.opening_id for o in selected], openings=[o.to_dict() for o in selected],
                 openings_file=openings["file"], openings_set_sha256=openings["record"]["sets"]["sha256"],
-                candidates_file=candidates["file"], players=players,
+                candidates_file=candidates_file, players=players,
                 score_player_id=right.player_id if comparison == "P-versus-R" else left.player_id,
                 score_orientation={"P-versus-R": "R's score against P",
                                    "fixed-opponent": "R's score against the fixed opponent",
@@ -956,6 +995,8 @@ def create_plan(matches_root, *, root, kind, candidate=None, opponent=None, open
                                else "scores only for a finished schedule"),
                 selection_file=None if selection is None else identity(selection_path),
                 created_utc=_now())
+    if boundary is not None:
+        plan["trained_record"] = boundary
     plan["schedule"] = list(jobs(plan))
     publish_once(directory / "plan.json", sealed(plan))
     if kind == "test":
@@ -982,6 +1023,11 @@ def load_plan(directory, root, *, check_sources=True):
 def verify_inputs(plan, root, matches_root):
     """Checkpoint bytes and the frozen opening, candidate and selection files still match."""
     root, matches_root = Path(root).resolve(), Path(matches_root)
+    if plan.get("trained_record") is not None:
+        from chess_rl.selfplay import _read
+        record = plan["trained_record"]
+        if digest(_read(root / record["path"])) != record["content_sha256"]:
+            raise ValueError("trained.json changed since the PPO match plan was frozen")
     frozen_openings = plan["openings_file"]
     if frozen_openings is not None and (not (matches_root / "openings.json").exists()
                                         or identity(matches_root / "openings.json") != frozen_openings):
@@ -1116,7 +1162,7 @@ _WORKER_LOCK = None
 def load_players(plan, root):
     """Bind each search player to its verified checkpoint bytes; both networks load once per worker."""
     from chess_rl.search.real_evaluator import RealEvaluator
-    settings = SearchSettings(plan["settings"]["simulation_budget"])
+    settings = SearchSettings.from_dict(plan["settings"])
     players = []
     for entry in plan["players"]:
         if entry["type"] == "search":
@@ -1337,7 +1383,8 @@ def match_report(directory, root):
         raise ValueError(f"{plan['match_id']}: {plan['planned_games'] - len(values)} games pending; scores are "
                          "reported only for a finished schedule (use status)")
     comparison = None
-    if plan["kind"] == "validation":
+    selection_validation = plan["kind"] == "validation" and plan["settings"].get("beta") is None
+    if selection_validation:
         candidates = plan_candidates(plan, directory.parent)
         selectable = [n for n, c in candidates["by_name"].items() if c["eligibility"] == "selectable"]
         matches = {}
@@ -1362,12 +1409,15 @@ def match_report(directory, root):
                   failures=summary["status_counts"]["failed"] + summary["status_counts"]["interrupted"],
                   timing=timing_report(plan, values),
                   sources_match_plan=plan["sources"] == source_hashes(root, sorted(plan["sources"])))
-    if plan["kind"] == "validation":
+    if selection_validation:
         report["eligibility"] = candidates["by_name"][plan["score_player_id"]]["eligibility"]
         if comparison is not None:
             report["comparison_with_selectable_on_common_pairs"] = comparison
         report["note"] = ("validation picks among candidates; the selection biases the selected candidate's "
                           "interval upward, so validation never supports an improvement claim")
+    if plan["kind"] == "ppo" or (plan["kind"] == "validation" and not selection_validation):
+        report["eligibility"] = "report-only"
+        report["note"] = "Independent paired validation match. The score is reported for the candidate against P."
     if plan["kind"] == "policy":
         report["note"] = POLICY_RULE
     if plan["kind"] == "head-to-head":

@@ -8,10 +8,11 @@ import tempfile
 from typing import Protocol
 
 import chess
+import numpy as np
 
 from chess_rl.adapter import ChessState, apply_move, move_to_id, terminal_result
 from chess_rl.search.game import SearchAttempt
-from chess_rl.search.puct import Evaluator, Node, SearchConfig
+from chess_rl.search.puct import Evaluator, Node, SearchConfig, select_edge, softmax_puct_selector, validate_beta
 from chess_rl.search.runner import SearchFailure, search
 
 
@@ -88,17 +89,34 @@ class DecisionFailure(Exception):
 class SearchSettings:
     simulation_budget: int = 16
     config: SearchConfig = SearchConfig()
+    beta: float | None = None
+    # Older deterministic records omit the traversal mode from their player identity.
+    explicit_mode: bool = False
 
     def __post_init__(self):
         integer(self.simulation_budget, "simulation_budget", 1)
         if not isinstance(self.config, SearchConfig):
             raise ValueError("config must be SearchConfig")
+        if self.beta is not None:
+            validate_beta(self.beta)
 
     def to_dict(self):
-        return dict(simulation_budget=self.simulation_budget, c_puct=float(self.config.c_puct),
-                    unvisited_value=float(self.config.unvisited_value),
-                    exploration_noise=False, exploration=None,
-                    selection="evaluation-max-visits-smallest-id", fresh_root=True)
+        settings = dict(simulation_budget=self.simulation_budget, c_puct=float(self.config.c_puct),
+                        unvisited_value=float(self.config.unvisited_value),
+                        exploration_noise=False, exploration=None,
+                        selection="evaluation-max-visits-smallest-id", fresh_root=True)
+        if self.explicit_mode or self.beta is not None:
+            settings.update(search_mode="deterministic-puct" if self.beta is None else "softmax-puct",
+                            beta=None if self.beta is None else float(self.beta), move_temperature=0)
+        return settings
+
+    @classmethod
+    def from_dict(cls, raw):
+        config = SearchConfig(c_puct=raw["c_puct"], unvisited_value=raw["unvisited_value"])
+        settings = cls(raw["simulation_budget"], config, raw.get("beta"), explicit_mode="search_mode" in raw)
+        if settings.to_dict() != raw:
+            raise ValueError("unsupported or inconsistent frozen search settings")
+        return settings
 
 
 @dataclass(frozen=True)
@@ -144,8 +162,11 @@ class SearchPlayer:
                 None if cause is None else str(cause), error.stage if isinstance(error, SearchFailure) else None)
             return dict(**asdict(trace), search_status=status, selected_id=trace.move_id)
         try:
+            selector = select_edge
+            if self.settings.beta is not None:
+                selector = softmax_puct_selector(self.settings.beta, np.random.default_rng(seed))
             result = search(root, self.settings.simulation_budget, config=self.settings.config,
-                            evaluator=self.evaluator, exploration=None)
+                            evaluator=self.evaluator, exploration=None, selector=selector)
         except (Exception, KeyboardInterrupt, SystemExit) as exc:
             cause = exc.__cause__ if isinstance(exc, SearchFailure) else exc
             raise DecisionFailure(cause or exc, details("interrupted" if isinstance(

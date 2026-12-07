@@ -275,12 +275,12 @@ def test_root_noise_independent_oracle_and_restoration(monkeypatch):
     expected = np.array([.75 * p + .25 * z for (_, p), z in zip(priors, noise)])
     original_traverse = runner.traverse
     seen = []
-    def observe(root, config, evaluator):
+    def observe(root, config, evaluator, *, selector):
         actual = np.array([edge.prior for edge, _ in priors])
         np.testing.assert_array_equal(actual, expected)
         assert root.result.priors.tobytes() == original_array
         assert actual.sum() == pytest.approx(1)
-        resolved = original_traverse(root, config, evaluator)
+        resolved = original_traverse(root, config, evaluator, selector=selector)
         for step in resolved.path:
             if step.child.edges:
                 assert all(e.prior == float(step.child.result.priors[i]) for i, e in step.child.edges.items())

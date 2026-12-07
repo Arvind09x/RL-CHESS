@@ -5,6 +5,7 @@ candidates  freeze P, the validation candidates and their eligibility, and the s
             --round 2 freezes candidates-round2.json (round-1 entries carried over, R2 runs added)
 plan        freeze one match (players, openings, seeds, settings, runtime, sources); plays nothing
             (--kind policy: the no-search diagnostic, 1 simulation = the raw policy's top move)
+            (--kind ppo: report-only validation of PPO rollout 20 against its starting checkpoint P)
 run         play or resume every game without a stored record
 status      counts only, no scores
 report      smoke: statuses, lengths and timing; other matches: scores of a finished schedule only
@@ -18,8 +19,18 @@ from pathlib import Path
 
 from chess_rl.evaluation import match_campaign as M
 from chess_rl.evaluation.pilot import atomic_json
+from chess_rl.search.puct import validate_beta
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def positive_beta(value):
+    beta = float(value)
+    try:
+        validate_beta(beta)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    return beta
 
 
 def main():
@@ -39,6 +50,8 @@ def main():
     plan.add_argument("--opponent", help="rung: one of " + ", ".join(M.RUNG_OPPONENTS) +
                       "; head-to-head: the second frozen candidate")
     plan.add_argument("--no-search", action="store_true", help="head-to-head only: 1 simulation (raw policy)")
+    plan.add_argument("--beta", type=positive_beta,
+                      help="sample traversal edges from softmax(PUCT score / beta); default: deterministic PUCT")
     plan.add_argument("--stockfish", type=Path, help="Stockfish rungs: the pinned executable (full sha256 is checked)")
     plan.add_argument("--device", choices=("cpu", "cuda:0"), required=True)
     plan.add_argument("--workers", type=int, required=True)
@@ -66,7 +79,7 @@ def main():
         result = M.create_plan(matches, root=root, kind=args.kind, candidate=args.candidate, opponent=args.opponent,
                                openings_path=openings_path, candidates_path=candidates_path, device=args.device,
                                workers=args.workers, selection_path=paths["selection"],
-                               stockfish=args.stockfish,
+                               stockfish=args.stockfish, beta=args.beta,
                                simulations=(M.POLICY_SIMULATIONS if args.kind == "policy" or args.no_search
                                             else M.SIMULATIONS))
         result = {k: v for k, v in result.items() if k not in ("schedule", "openings", "sources")}

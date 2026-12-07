@@ -9,7 +9,7 @@ import numpy as np
 from chess_rl.adapter import Evaluation, TerminalResult, id_to_move, legal_mask
 from chess_rl.contracts import MOVE_COUNT
 from .evaluator import evaluate
-from .puct import Evaluator, Node, SearchConfig, backup, expand, traverse
+from .puct import Evaluator, Node, SearchConfig, backup, expand, select_edge, traverse
 
 
 @dataclass(frozen=True)
@@ -157,7 +157,7 @@ def _snapshot(root, budget, completed, move_id=None):
 
 def search(root: Node, simulation_budget: int, *, config: SearchConfig = SearchConfig(),
            evaluator: Evaluator = evaluate, exploration: TrainingExploration | None = None,
-           rng: np.random.Generator | None = None) -> SearchResult:
+           rng: np.random.Generator | None = None, selector=select_edge) -> SearchResult:
     """Prepare root, complete exactly budget successful nonempty backups, select.
 
     Budget counts additional completions, including when reusing a root.
@@ -192,7 +192,7 @@ def search(root: Node, simulation_budget: int, *, config: SearchConfig = SearchC
                 edge.prior = (1 - epsilon) * prior + epsilon * float(sample)
         stage = "simulation"
         while completed < simulation_budget:
-            resolved = traverse(root, config, evaluator)
+            resolved = traverse(root, config, evaluator, selector=selector)
             count = backup(resolved)
             if count != 1 or not resolved.completed or not resolved.path:
                 raise RuntimeError("Nonterminal simulation did not complete a nonempty backup")

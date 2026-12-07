@@ -18,8 +18,8 @@ torch = pytest.importorskip("torch")
 
 from chess_rl.adapter import make_state
 from chess_rl.evaluation import match_campaign as M
-from chess_rl.evaluation.matches import Opening, digest, summarize
-from chess_rl.evaluation.players import SearchSettings
+from chess_rl.evaluation.matches import Opening, OpeningSets, digest, summarize
+from chess_rl.evaluation.players import SearchPlayer, SearchSettings
 from chess_rl.position_sampling import rule_position
 from chess_rl.training.checkpoints import DataOrder, ModelConfig, Progress, save_checkpoint
 from chess_rl.training.trainer import LossWeights
@@ -257,12 +257,111 @@ def test_round1_candidate_record_matches_the_decision():
 
 # Plans.
 
+@pytest.mark.parametrize("value", ["0", "-0.2", "nan", "inf", "-inf"])
+def test_plan_cli_rejects_invalid_beta(value):
+    result = subprocess.run([sys.executable, str(ROOT / "scripts/run_match.py"), "plan", "--kind", "ppo",
+                             "--device", "cpu", "--workers", "5", f"--beta={value}"],
+                            capture_output=True, text=True)
+    assert result.returncode == 2 and "beta must be finite and positive" in result.stderr
+
+
+def test_legacy_plan_restores_deterministic_players(world, runtime):
+    from chess_rl.search.puct import Node
+    from chess_rl.search.runner import search
+
+    matches = setup_matches(world, "legacy")
+    frozen = plan(world, matches, runtime)
+    # Rebuild the saved v1 representation, including the metadata checked against game records.
+    for settings in [frozen["settings"], *(p["metadata"]["settings"] for p in frozen["players"])]:
+        for field in ("search_mode", "beta", "move_temperature"):
+            del settings[field]
+    del frozen["sha256"]
+    directory = matches / "legacy-copy"
+    M.publish_once(directory / "plan.json", M.sealed(frozen))
+    saved = M.load_plan(directory, world["root"])
+    for player in M.load_players(saved, world["root"]):
+        state = make_state()
+        result = search(Node(state), 2, evaluator=player.evaluator)
+        assert player.settings.beta is None
+        for seed in (0, 9):
+            decision = player.choose(state, seed=seed)
+            assert decision.move_id == result.move_id
+            assert {i: n for i, n, _ in decision.details["visited_edges"]} == {
+                int(i): result.root_visits[i] for i in result.root_visits.nonzero()[0]}
+
+
+def test_stochastic_match_matches_ppo_root_visits_and_move(world):
+    from chess_rl.search.ppo import record_move
+    from chess_rl.search.real_evaluator import RealEvaluator
+
+    state = make_state(moves_uci=("e2e4", "c7c5", "g1f3"))
+    evaluator = RealEvaluator(world["root"] / world["spec"]["P"]["path"])
+    player = SearchPlayer("P", "P", "fixture", evaluator, SearchSettings(128, beta=.20))
+    trace = record_move(state, evaluator, seed=2303, beta=.20, move_temperature=0)
+    decision = player.choose(state, seed=2303)
+    counts = [0] * len(trace.root_visits)
+    for move_id, n, _ in decision.details["visited_edges"]:
+        counts[move_id] = n
+    assert tuple(counts) == trace.root_visits and sum(counts) == 128
+    assert decision.move_id == trace.played_move_id == counts.index(max(counts))
+
+
+def test_ppo_plan_reload_and_paired_smoke(world, runtime, monkeypatch, tmp_path):
+    from chess_rl.selfplay import _write
+
+    root = world["root"]
+    monkeypatch.setitem(M.ROUND1_CANDIDATES, "P", world["spec"]["P"])
+    boundary = root / M.PPO_BOUNDARY
+    training = boundary.parent / "training"
+    training.mkdir(parents=True)
+    candidate = world["spec"]["candidates"][0]
+    update = training / "update-000042.pt"
+    shutil.copyfile(root / candidate["path"], update)
+    _write(boundary, dict(checkpoint=update.name, sha256="0" * 64))
+    with pytest.raises(ValueError, match="recorded SHA-256"):
+        M.ppo_match_checkpoints(root)
+    _write(boundary, dict(checkpoint=update.name, sha256=candidate["sha256"]), replace=True)
+
+    # Near-draw positions exercise both workers and yield two complete pairs for the bootstrap.
+    white = Opening("near-draw-w", "7k/8/8/8/8/8/8/KR6 w - - 98 51", (), False, "fixture")
+    black = Opening("near-draw-b", "7k/8/8/8/8/8/8/KR6 b - - 98 51", (), False, "fixture")
+    test = Opening.from_state("test", make_state(), source="fixture")
+    sets = OpeningSets("fixture", (white, black), (test,))
+    rows = {split: [dict(split=split, rule_position=o.rule_key()) for o in getattr(sets, split)]
+            for split in ("validation", "test")}
+    M.publish_once(tmp_path / "openings.json", M.sealed(dict(schema=M.OPENINGS_SCHEMA, sets=sets.to_dict(),
+                   registry_rows=rows, smoke=dict(openings=[]))))
+    p = plan(world, tmp_path, runtime, kind="ppo", candidate=None, simulations=128, beta=.20, count=2)
+    assert p["match_id"] == "ppo-P-vs-rollout-0020-beta0.2"
+    directory = tmp_path / p["match_id"]
+    saved = M.load_plan(directory, root)
+    players = M.load_players(saved, root)
+    assert saved["players"][1]["path"] == str(update.relative_to(root))
+    assert saved["players"][1]["eligibility"] == "report-only"
+    for player in players:
+        settings = player.metadata()["settings"]
+        assert settings == saved["settings"]
+        assert settings["search_mode"] == "softmax-puct" and player.settings.beta == .20
+        assert settings["move_temperature"] == 0 and settings["exploration_noise"] is False
+    assert M.run(directory, root)["finished"]
+    before = records(tmp_path, p["match_id"])
+    assert len(before) == 4
+    for game in before.values():
+        assert game["record"]["status"] == "completed" and len(game["record"]["attempts"]) == 2
+        assert all(a["details"]["completed_simulations"] == 128 for a in game["record"]["attempts"])
+    assert M.run(directory, root)["finished"] and records(tmp_path, p["match_id"]) == before
+    report = M.match_report(directory, root)
+    assert report["eligibility"] == "report-only" and report["score_player_id"] == "rollout-0020"
+    assert report["summary"]["complete_pair_score"] == .5
+    assert report["summary"]["paired_uncertainty"]["interval"] == [.5, .5]
+
 def test_plan_freezes_pairing_settings_and_refuses_changes(world, runtime):
     matches = setup_matches(world, "plans")
     mix = plan(world, matches, runtime)
     pure = plan(world, matches, runtime, candidate="R1-pure-full")
     assert mix["opening_ids"] == pure["opening_ids"] and mix["settings"] == pure["settings"]
-    assert mix["settings"] == SearchSettings(2).to_dict() and mix["settings"]["exploration"] is None
+    assert mix["settings"] == SearchSettings(2, explicit_mode=True).to_dict()
+    assert mix["settings"]["search_mode"] == "deterministic-puct" and mix["settings"]["beta"] is None
     assert [p["metadata"]["player_id"] for p in mix["players"]] == ["P", "R1-mix"]
     assert mix["score_player_id"] == "R1-mix"
     schedule = mix["schedule"]

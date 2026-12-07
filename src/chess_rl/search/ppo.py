@@ -9,7 +9,7 @@ from torch.utils.checkpoint import checkpoint
 
 from chess_rl.adapter import ChessState, TerminalResult, apply_move, make_state, terminal_result
 from chess_rl.contracts import MOVE_COUNT
-from .puct import Evaluator, Node, SearchConfig, backup, expand, puct_score, traverse
+from .puct import Evaluator, Node, SearchConfig, backup, expand, softmax_puct_selector, traverse
 from .real_evaluator import nonterminal_probabilities
 from .runner import TrainingExploration, root_visits, select_move
 
@@ -70,28 +70,15 @@ class MoveTrace:
 def record_move(state: ChessState, evaluator: Evaluator, *, seed: int, beta: float,
                 config: SearchConfig = SearchConfig(), move_temperature: float = 1) -> MoveTrace:
     """Pre-expand a fresh root, sample every edge, then select the played move from root visits."""
-    if not isfinite(beta) or beta <= 0:
-        raise ValueError("beta must be finite and positive")
     if type(seed) is not int or seed < 0:
         raise ValueError("seed must be a nonnegative integer")
     rng = np.random.default_rng(seed)
+    choices = []
+    sample = softmax_puct_selector(beta, rng, on_choice=lambda i, logp: choices.append(Choice(i, logp)))
     root = Node(state)
     initial = expand(root, evaluator)
     if isinstance(initial, TerminalResult):
         raise ValueError("cannot record a move from a terminal root")
-
-    choices = []
-
-    def sample(node, config):
-        visits = node.parent_visits
-        edges = tuple(node.edges.values())  # expand inserts all legal IDs in ascending order.
-        scores = np.array([puct_score(edge, visits, config) for edge in edges])
-        logits = (scores - scores.max()) / beta
-        log_probs = logits - np.log(np.exp(logits).sum())
-        index = rng.choice(len(edges), p=np.exp(log_probs))
-        edge = edges[index]
-        choices.append(Choice(edge.move_id, float(log_probs[index])))
-        return edge
 
     traversals = []
     for _ in range(TRAVERSALS):

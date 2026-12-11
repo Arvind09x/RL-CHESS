@@ -9,6 +9,24 @@
 
 The CPU milestones and B200 benchmarks below used the R1-mix pilot lineage. Their saved traces and checkpoints serve as engineering fixtures. The fresh launch starts from P's weights with a fresh PPO optimizer in `runs/train/ppo-1-beta020-tau30`. From the B200 repository root, submit it with `sbatch jobs/b200/ppo-fresh.sbatch`.
 
+## Inspect drift in the 20 completed rollouts
+
+Pull the latest main branch in the checkout holding the run. Inside an existing compute allocation, run the following command. It reads only JSON and needs only the Python standard library.
+
+```bash
+.venv-cuda-cu128/bin/python scripts/diagnose_ppo_drift.py
+```
+
+For a separate Slurm job, submit `sbatch jobs/b200/diagnose-ppo-drift.sbatch`. The B200 `gpu-small` partition reserves a GPU slice even though the analysis uses only CPU. Read `slurm-ppo-drift-JOBID.out` for the tables and `runs/ppo-drift-JOBID.json` for each rollout's quarters. The job never starts training or loads weights.
+
+For offline analysis, copy `rollouts.json` and each rollout's `trained.json`, `training/training.json`, `training/targets.json` and `training/update-*.json`, preserving paths. Run `python3 scripts/diagnose_ppo_drift.py --directory PATH --rollouts 20 --output drift.json`. The output path must be new. The analyzer checks record hashes, recorded checkpoint lineage, cumulative optimizer steps and complete move coverage in both passes.
+
+Read the first pass from Q1 to Q4, then compare Q4 with the second pass. Each quarter spans roughly a fourth of the updates in that pass. A rising fraction of changed terms already in pass one points to drift before the moves are reused. A rise concentrated in pass two would make a one-pass comparison useful. Check how often the trend holds across rollouts, since longer games carry more weight in the pooled statistics.
+
+- Ratios compare the current and collection probabilities of recorded **search decisions**. The first minibatch is evaluated before any update in that rollout. Its maximum absolute deviation must be at most `1e-6`.
+- Mean absolute deviation, outside fraction and changed fraction each weight decisions equally. Outside counts both tails beyond the configured clip band. Changed counts only the upper tail for positive advantages and the lower tail for negative advantages. Both fractions use all decisions as the denominator.
+- PPO and win/draw/loss (WDL) losses weight real moves equally. The fixed advantage distribution counts each move once. A lower WDL loss on reused moves shows better training fit. These logs alone cannot establish policy KL, gradient variance or playing strength.
+
 ## Combined optimization work before PPO-1
 
 Job 2447 established the buffered FP32 batch-16 collector as the reference at 1.623 real moves/s. The trainer already replays queued games at their recorded batch shape. The following changes form one implementation for the main experiment.

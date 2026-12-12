@@ -46,3 +46,12 @@ scripts/verify_ppo2.py /private/tmp/ppo2-baseline-P --batch-size 2 with microbat
 moments, step counters, losses and clipping counts at all four updates from P.
 Single-move gradients matched exactly. Cache bytes were 2,180,023 dense and 253,849
 compressed. Only the optional update callback enters existing training code.
+
+## 4. Scaled collection
+
+tests/test_ppo2_collection.py passed both cases. Reused collect_fast and its
+single inference owner unchanged. The interrupted two-worker fixture resumed
+without rewriting its committed move, leaked no workers and matched complete
+current traces including plies 29 and 30. Production jobs derive solely from
+seed, rollout and game ID. A larger 48-endgame CPU check with P is running
+in /private/tmp/ppo2-scale48, logs ppo2-scale.log and ppo2-full128.log.

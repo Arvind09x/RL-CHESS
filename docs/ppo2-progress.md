@@ -84,3 +84,11 @@ Ran 20 short trials (five variants, one excluded warmup and three measured).
 ppo2-cpu-results.json has all measurements. Timings overlap and other tests
 shared this host. Keep current/prepared. CUDA, Linux, paid cost and full-game
 benchmarks remain open. No GPU rental, publication or production training.
+
+## 7. Separate inference shape check and handback
+
+At 32 fresh rows, both schedules matched all 48 endgames and all 33,430
+decisions passed frozen replay (8.88e-16 maximum). Mean fill 23.43, maximum
+28. Stop the local shape sweep here. Results and commands are in ppo2-runpod.md.
+The branch is local. The next work is the owner's Runpod phase, beginning with
+the pinned Linux test suite and device preflight before production or projections.

@@ -213,3 +213,19 @@ PY=.venv/bin/python
 "$PY" -B scripts/verify_ppo2.py runs/checks/ppo2-scale-cpu/scaled --workers 2 --microbatch 1
 "$PY" -B scripts/benchmark_ppo2.py runs/benchmarks/ppo2-cpu --dense --repeats 3
 ```
+
+### Optional shape study
+
+The scaled 16-row CPU fixture filled 98.7% of rows. A fresh 32-row run with
+the same 48 endgames matched across worker schedules, and all 33,430
+decisions replayed within 8.88e-16 at that shape. Mean fill was 23.43 of
+32 and the largest forward used 28 real rows. This did not justify 48 rows
+on this fixture. Keep 16 as default. The 32-row control uses the original
+concurrency with a changed shape in a new directory. It is a diagnostic only.
+
+```bash
+"$PY" -B scripts/check_ppo2_scale.py runs/checks/ppo2-rows32 --rows 32 --device cpu
+```
+
+Repeat on CUDA if 16-row utilization warrants it, then run the paired trainer
+check on the new scaled directory before considering a production shape change.

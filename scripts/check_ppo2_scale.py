@@ -14,6 +14,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--device", default="cpu", choices=("cpu", "cuda:0"))
+    parser.add_argument("--rows", type=int, default=16, choices=(16, 32, 48))
     args = parser.parse_args()
     configure(args.device)
     args.directory.mkdir(parents=True)
@@ -21,14 +22,38 @@ def main():
     jobs = [job | dict(initial_fen=openings[i % 2]["initial_fen"], history_complete=False)
             for i, job in enumerate(game_jobs(0))]
     games = []
-    for label, schedule in (("current", None), ("scaled", Schedule())):
+    # At other shapes the control uses current concurrency, never the current production label.
+    control = ("current", None) if args.rows == 16 else ("control", Schedule(5, 5, 24, args.rows))
+    for label, schedule in (control, ("scaled", Schedule(rows=args.rows))):
         folder = args.directory / label
         plan = collection_plan(P, SHA, args.device, schedule)
         report = collect_fast(folder, plan, jobs, beta=.2, sample_plies=30)
         games.append(open_games(folder, report, SHA))
         print(label, json.dumps({k: v for k, v in report.items() if k != "games"}), flush=True)
     compare_games(*games)
-    print("All 48 games matched.")
+    print("All 48 games matched.", flush=True)
+    if args.rows != 16:
+        from chess_rl.search.vector_ppo import prepare_vector, replay_vector
+        from chess_rl.training.checkpoints import load_inference
+        from chess_rl.training.ppo2_gate import check_operations
+        from chess_rl.training.search_ppo import RATIO_ATOL
+
+        check_operations(args.device)
+        model = load_inference(P, device=args.device).model
+        worst = 0.
+        decisions = 0
+        for game in games[1].values():
+            if game.collection_batch_size != args.rows:
+                raise ValueError("collection shape mismatch")
+            for trace in game.traces:
+                replay = replay_vector(trace, prepare_vector(trace), model, args.rows)
+                error = (replay.ratios.detach() - 1).abs().max().item()
+                if not error <= RATIO_ATOL:
+                    raise ValueError(f"frozen ratio mismatch at {trace.seed}, error {error}")
+                worst = max(worst, error)
+                decisions += len(replay.ratios)
+                del replay
+        print(json.dumps(dict(rows=args.rows, decisions=decisions, max_frozen_error=worst)))
 
 
 if __name__ == "__main__":

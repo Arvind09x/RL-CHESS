@@ -55,3 +55,16 @@ without rewriting its committed move, leaked no workers and matched complete
 current traces including plies 29 and 30. Production jobs derive solely from
 seed, rollout and game ID. A larger 48-endgame CPU check with P is running
 in /private/tmp/ppo2-scale48, logs ppo2-scale.log and ppo2-full128.log.
+
+## 5. Launcher and recovery
+
+scripts/check_ppo2_scale.py /private/tmp/ppo2-scale48 matched every trace from
+P in 48 short endgames (144 moves). Single trials averaged 11.86 vs 15.80 rows
+filled. No inference about full games or GPU speed. The P current/prepared
+launcher fixture completed locally. All 5 tests/test_ppo2_run.py cases passed.
+Each combination recovered a collection interruption and an interrupted log write
+after Adam, preserving the first move and checkpoint. The prepared cases blocked
+both accelerated imports. A verified fork ignored the broken successor, preserved
+the source and matched the independent continuation including model, moments,
+counters, order and RNG. Runtime and checkpoint corruption were rejected.
+Use docs/ppo2-runpod.md for the CLI. Next finish preflight, benchmarks, and regression.

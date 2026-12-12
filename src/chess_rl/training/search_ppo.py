@@ -431,7 +431,12 @@ def _train(directory, games, identity, initial_checkpoint, source_sha256, settin
             path = directory / f"update-{step:06d}.pt"
             if verify_first is not None and path.exists():
                 raise ValueError("frozen first-minibatch verification requires a fresh run")
+            log = path.with_suffix(".json")
             if path.exists():
+                if update is not None and log.exists():
+                    from chess_rl.selfplay_campaign import _sha256
+                    if _read(log)["checkpoint_sha256"] != _sha256(path):
+                        raise ValueError("saved optimizer checkpoint hash mismatch")
                 metadata = load_inference(path).provenance
                 if {k: v for k, v in metadata.items() if k != "last_update"} != run:
                     raise ValueError("PPO checkpoint belongs to another run")
@@ -489,8 +494,10 @@ def _train(directory, games, identity, initial_checkpoint, source_sha256, settin
                 if pooled:
                     timing["checkpoint_seconds"] = perf_counter() - started
                     _write(directory / f'timing-{step:06d}.json', timing, replace=True)
-            log = directory / f"update-{step:06d}.json"
             report = dict(step=step, pass_index=pass_index, move_indices=list(indices), **metrics)
+            if update is not None:
+                from chess_rl.selfplay_campaign import _sha256
+                report["checkpoint_sha256"] = _sha256(path)
             if log.exists():
                 if _read(log) != report:
                     raise ValueError("update log disagrees with committed PPO checkpoint")

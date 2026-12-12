@@ -360,16 +360,16 @@ def batch_identity(games):
 
 
 def train_batch(directory, games, initial_checkpoint, source_sha256, settings, *, stop_after_updates=None,
-                verify_first=None, previous_update=None, retain=False, replay_mode="reference"):
+                verify_first=None, previous_update=None, retain=False, replay_mode="reference", update=None):
     """Pool in game ID and ply order. With a verification dict, check only the frozen first batch."""
     if not games or not all(isinstance(key, str) and key for key in games):
         raise ValueError("a batch requires named games")
     return _train(directory, sorted(games.items()), batch_identity(games), initial_checkpoint,
-                  source_sha256, settings, stop_after_updates, verify_first, previous_update, retain, replay_mode)
+                  source_sha256, settings, stop_after_updates, verify_first, previous_update, retain, replay_mode, update)
 
 
 def _train(directory, games, identity, initial_checkpoint, source_sha256, settings, stop_after_updates,
-           verify_first=None, previous_update=None, retain=False, replay_mode="reference"):
+           verify_first=None, previous_update=None, retain=False, replay_mode="reference", update=None):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     pooled = games[0][0] is not None
@@ -400,7 +400,7 @@ def _train(directory, games, identity, initial_checkpoint, source_sha256, settin
             raise ValueError("optimizer continuation differs from collection checkpoint")
         offset = previous_update.progress.step
         run["prior_optimizer_steps"] = offset
-    if replay_mode not in ("reference", "prepared", "prepared-root"):
+    if replay_mode not in ("reference", "prepared", "prepared-root") and not (replay_mode == "vectorized" and update):
         raise ValueError("unknown replay mode")
     if replay_mode != "reference":
         run["replay_mode"] = replay_mode
@@ -453,7 +453,7 @@ def _train(directory, games, identity, initial_checkpoint, source_sha256, settin
                 options = dict(clip_epsilon=settings.clip_epsilon, value_weight=settings.value_weight,
                                leaf_batch_size=settings.leaf_batch_size, check_behavior=step == 1,
                                timing=timing, verify_moves=rows)
-                if replay_mode != "reference":
+                if replay_mode in ("prepared", "prepared-root"):
                     for i in indices:
                         if i not in cache:
                             cache[i] = prepare_move(samples[i].trace)
@@ -462,14 +462,14 @@ def _train(directory, games, identity, initial_checkpoint, source_sha256, settin
                         for i in indices:
                             del cache[i]
                 try:
-                    metrics = update_minibatch(model, optimizer, minibatch, **options,
+                    metrics = (update or update_minibatch)(model, optimizer, minibatch, **options,
                                                activation_checkpointing=not retain)
                 except _ReplayOutOfMemory:
                     # Leave the exception scope before retrying so its traceback releases the graph.
                     metrics = None
                 if metrics is None:
                     torch.cuda.empty_cache()
-                    metrics = update_minibatch(model, optimizer, minibatch, **options, activation_checkpointing=True)
+                    metrics = (update or update_minibatch)(model, optimizer, minibatch, **options, activation_checkpointing=True)
                     if timing is not None:
                         timing["recomputed_after_oom"] = True
                 if timing is not None:

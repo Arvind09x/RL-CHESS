@@ -1,0 +1,170 @@
+"""Bounded CPU preparation and a single differentiable, fixed-row replay owner."""
+from collections import OrderedDict, deque
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import fields
+from itertools import batched
+from math import isfinite
+from multiprocessing import get_context
+import sys
+from time import perf_counter
+
+import numpy as np
+import torch
+
+from chess_rl.runtime import configure
+from chess_rl.search.vector_ppo import evaluate_tree, network, prepare_vector
+from .losses import soft_wdl_cross_entropy
+from .search_ppo import RATIO_ATOL
+from .trainer import finite_tensors
+
+
+def _worker_init():
+    configure("cpu", threads=1)
+
+
+def _prepare(trace, dense):
+    start = perf_counter()
+    plan = prepare_vector(trace, dense)
+    size = sys.getsizeof(plan) + sum(sys.getsizeof(getattr(plan, f.name)) for f in fields(plan))
+    size += sum(map(sys.getsizeof, plan.legal_ids))
+    return plan, size, perf_counter() - start
+
+
+class Preparation:
+    """Capacity in bytes excludes active microbatch, pending results and source journals."""
+    def __init__(self, *, workers, prefetch, cache_bytes, dense):
+        if workers < 0 or prefetch < 1 or cache_bytes < 0:
+            raise ValueError("invalid CPU preparation limits")
+        self.workers, self.prefetch = workers, prefetch
+        self.limit, self.dense = cache_bytes, dense
+        self.cache = OrderedDict()
+        self.pool = None
+        self.used = self.peak = self.hits = self.misses = 0
+        self.seconds = self.wait_seconds = 0.
+
+    def __enter__(self):
+        if self.workers:
+            self.pool = ProcessPoolExecutor(self.workers, mp_context=get_context("spawn"),
+                                            initializer=_worker_init)
+        return self
+
+    def __exit__(self, *exc):
+        if self.pool:
+            self.pool.shutdown(wait=True, cancel_futures=True)
+        self.cache.clear()
+        self.used = 0
+
+    def ordered(self, samples):
+        pending = deque()
+        todo = iter(samples)
+
+        def fill():
+            while len(pending) < self.prefetch:
+                sample = next(todo, None)
+                if sample is None:
+                    break
+                key = id(sample.trace)
+                hit = self.cache.pop(key, None)
+                if hit:
+                    self.used -= hit[1]
+                future = None
+                if not hit and self.pool:
+                    future = self.pool.submit(_prepare, sample.trace, self.dense)
+                pending.append((sample, key, hit, future))
+
+        fill()
+        while pending:
+            sample, key, hit, future = pending.popleft()
+            if hit:
+                self.hits += 1
+                plan, size, trace = hit
+                if trace is not sample.trace:
+                    raise ValueError("cached trace mismatch")
+            else:
+                self.misses += 1
+                start = perf_counter()
+                plan, size, seconds = future.result() if future else _prepare(sample.trace, self.dense)
+                self.wait_seconds += perf_counter() - start
+                self.seconds += seconds
+                if size <= self.limit and key not in self.cache:
+                    while self.used + size > self.limit:
+                        self.used -= self.cache.popitem(last=False)[1][1]
+                    self.cache[key] = (plan, size, sample.trace)
+                    self.used += size
+                    self.peak = max(self.peak, self.used)
+            fill()
+            yield sample, plan
+
+
+def replay_group(model, group, rows, recompute):
+    """Network calls may span move boundaries. Only the last call needs suffix padding."""
+    if any((sample.collection_batch_size or 1) != rows for sample, _ in group):
+        raise ValueError("replay must use the recorded network shape")
+    features = np.concatenate([plan.decode() for _, plan in group])
+    legal = tuple(ids for _, plan in group for ids in plan.legal_ids)
+    p, v = network(model, features, legal, rows, recompute)
+    node = edge = 0
+    for sample, plan in group:
+        n, k = len(plan.legal_ids), sum(map(len, plan.legal_ids))
+        replay = evaluate_tree(sample.trace, plan, p[edge:edge+k], v[node:node+n])
+        # Match the independent one-row outcome forward and its gradient.
+        _, logits = model(torch.from_numpy(features[node:node+1]).to(next(model.parameters())))
+        target = torch.zeros_like(logits)
+        target[0, sample.outcome_class] = 1
+        yield sample, replay, soft_wdl_cross_entropy(logits, target)
+        node += n
+        edge += k
+
+
+def vector_update(model, optimizer, samples, *, preparation, microbatch, leaf_batch_size,
+                  clip_epsilon, value_weight, check_behavior, activation_checkpointing,
+                  timing, verify_moves=None, observe=None):
+    if not samples or microbatch < 1 or verify_moves is not None:
+        raise ValueError("invalid vectorized update")
+    model.eval()
+    optimizer.zero_grad(set_to_none=True)
+    decisions = outside = changed = 0
+    error = actor_sum = outcome_sum = 0.
+    total, minimum, maximum = 0., float('inf'), 0.
+    rows = leaf_batch_size
+    start = perf_counter()
+    try:
+        for group in batched(preparation.ordered(samples), microbatch):
+            losses = []
+            for sample, replay, outcome in replay_group(model, group, rows, activation_checkpointing):
+                if observe:
+                    observe(sample, replay)
+                actor = replay.ppo_loss(sample.advantage, clip_epsilon=clip_epsilon)
+                losses.append((actor + value_weight * outcome) / len(samples))
+                r = replay.ratios.detach()
+                low, high = r < 1 - clip_epsilon, r > 1 + clip_epsilon
+                clipped = low if sample.advantage < 0 else high if sample.advantage > 0 else low & high
+                deviation = (r - 1).abs()
+                a, o, e, count, terms, change, lo, hi = torch.stack((
+                    actor.detach(), outcome.detach(), deviation.max(), (low | high).sum(),
+                    clipped.sum(), deviation.sum(), r.min(), r.max())).tolist()
+                total += change
+                minimum, maximum = min(minimum, lo), max(maximum, hi)
+                if not all(map(isfinite, (a, o, e))) or (check_behavior and e > RATIO_ATOL):
+                    raise ValueError(f"PPO parity or finite loss failure at move seed {sample.trace.seed}, error {e}")
+                actor_sum += a
+                outcome_sum += o
+                decisions += len(r)
+                outside += int(count)
+                changed += int(terms)
+                error = max(error, e)
+            torch.autograd.backward(losses)
+        grads = [p.grad for p in model.parameters()]
+        if any(g is None for g in grads) or not finite_tensors(grads):
+            raise ValueError("missing or nonfinite parameter gradient")
+        # Never retry an uncertain Adam step. A failure aborts to the durable cursor.
+        optimizer.step()
+        timing.update(vector_seconds=perf_counter() - start, cache_peak_bytes=preparation.peak,
+                      cache_hits=preparation.hits, cache_misses=preparation.misses,
+                      preparation_worker_seconds=preparation.seconds, preparation_wait_seconds=preparation.wait_seconds)
+        return dict(moves=len(samples), decisions=decisions, ppo_loss=actor_sum / len(samples),
+                    outcome_loss=outcome_sum / len(samples), max_abs_ratio_deviation=error,
+                    ratios_outside=outside, terms_changed=changed, sum_abs_ratio_deviation=total,
+                    min_ratio=minimum, max_ratio=maximum)
+    finally:
+        optimizer.zero_grad(set_to_none=True)

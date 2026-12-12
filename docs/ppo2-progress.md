@@ -31,3 +31,18 @@ revisits, a forced draw, mate, promotion, both signs, updated weights and recomp
 An initial zero gradient where the serial actor had no value dependency was fixed by
 removing that dependency for terminal-only trees. CUDA uses ordered addition across
 edges instead of floating point cumsum. Hardware verification remains required.
+
+## 3. Training and preparation
+
+Historical read-only scripts/ppo2_probe.py passed all 4,958 decisions and perturbed
+leaf checks, maximum frozen error 8.88e-16. Search-only five-trial medians were
+363.37 ms serial and 6.98 ms vectorized. This excludes neural execution and Adam.
+
+tests/test_ppo2_update.py passed 4 cases including sizes 1/2/4/8/16 on 16 short
+moves, bounded eviction, ordered spawn workers, two passes with a tail, failed ratio
+and OOM before Adam. Vector OOM aborts to the durable checkpoint, no automatic retry.
+scripts/verify_ppo2.py /private/tmp/ppo2-baseline-P --batch-size 2 with microbatch 1
+(dense) and 2 (two workers, compressed) passed 215 gradient tensors, weights,
+moments, step counters, losses and clipping counts at all four updates from P.
+Single-move gradients matched exactly. Cache bytes were 2,180,023 dense and 253,849
+compressed. Only the optional update callback enters existing training code.

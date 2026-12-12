@@ -41,6 +41,7 @@ class Preparation:
         self.pool = None
         self.used = self.peak = self.hits = self.misses = 0
         self.seconds = self.wait_seconds = 0.
+        self.evictions = self.prepared_bytes = 0
 
     def __enter__(self):
         if self.workers:
@@ -86,8 +87,10 @@ class Preparation:
                 plan, size, seconds = future.result() if future else _prepare(sample.trace, self.dense)
                 self.wait_seconds += perf_counter() - start
                 self.seconds += seconds
+                self.prepared_bytes += size
                 if size <= self.limit and key not in self.cache:
                     while self.used + size > self.limit:
+                        self.evictions += 1
                         self.used -= self.cache.popitem(last=False)[1][1]
                     self.cache[key] = (plan, size, sample.trace)
                     self.used += size
@@ -161,6 +164,7 @@ def vector_update(model, optimizer, samples, *, preparation, microbatch, leaf_ba
         optimizer.step()
         timing.update(vector_seconds=perf_counter() - start, cache_peak_bytes=preparation.peak,
                       cache_hits=preparation.hits, cache_misses=preparation.misses,
+                      cache_evictions=preparation.evictions, prepared_bytes=preparation.prepared_bytes,
                       preparation_worker_seconds=preparation.seconds, preparation_wait_seconds=preparation.wait_seconds)
         return dict(moves=len(samples), decisions=decisions, ppo_loss=actor_sum / len(samples),
                     outcome_loss=outcome_sum / len(samples), max_abs_ratio_deviation=error,

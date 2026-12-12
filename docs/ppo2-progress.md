@@ -114,3 +114,12 @@ Current vs scaled measured 8.96 vs 10.41 moves/s, mean fill 11.81 vs 15.88,
 last 16 completion span 0.225 vs 0.162 s. One fixture trial only. No
 standard starts. Seals bind actual source content, so use new fixtures after
 code changes. Next implement deterministic sampling and two-pass timing.
+
+### Light 2 · deterministic sampled updates
+
+Added complete-game targets, fixed two-pass index lists, disposable P + Adam
+and update_owner timings with cold/warm cache counters. Ran .venv/bin/python
+-m pytest -q -p no:cacheprovider tests/test_ppo2_light.py tests/test_ppo2_update.py
+(6 passed in 52.29 s). This includes partial groups, two passes, fresh state,
+sizes 1–16, eviction and OOM. Next gate the screen with serial evidence, time
+the finalists separately, persist each result and generate the report.

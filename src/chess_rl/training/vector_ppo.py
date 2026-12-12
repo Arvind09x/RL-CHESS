@@ -121,7 +121,7 @@ def replay_group(model, group, rows, recompute):
 
 def vector_update(model, optimizer, samples, *, preparation, microbatch, leaf_batch_size,
                   clip_epsilon, value_weight, check_behavior, activation_checkpointing,
-                  timing, verify_moves=None, observe=None):
+                  timing, verify_moves=None, observe=None, profile_clock=None):
     if not samples or microbatch < 1 or verify_moves is not None:
         raise ValueError("invalid vectorized update")
     model.eval()
@@ -133,6 +133,8 @@ def vector_update(model, optimizer, samples, *, preparation, microbatch, leaf_ba
     start = perf_counter()
     try:
         for group in batched(preparation.ordered(samples), microbatch):
+            if profile_clock:
+                started = profile_clock()
             losses = []
             for sample, replay, outcome in replay_group(model, group, rows, activation_checkpointing):
                 if observe:
@@ -156,7 +158,12 @@ def vector_update(model, optimizer, samples, *, preparation, microbatch, leaf_ba
                 outside += int(count)
                 changed += int(terms)
                 error = max(error, e)
+            if profile_clock:
+                backward = profile_clock()
+                timing["replay_seconds"] = timing.get("replay_seconds", 0.) + backward - started
             torch.autograd.backward(losses)
+            if profile_clock:
+                timing["backward_seconds"] = timing.get("backward_seconds", 0.) + profile_clock() - backward
         grads = [p.grad for p in model.parameters()]
         if any(g is None for g in grads) or not finite_tensors(grads):
             raise ValueError("missing or nonfinite parameter gradient")

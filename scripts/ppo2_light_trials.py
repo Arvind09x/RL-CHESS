@@ -52,6 +52,8 @@ def sample_games(games, real, limit=6):
 
     first = list(order(len(pool), 0)[:n])
     second = [first[i] for i in order(n, 1)]
+    if n > 1 and first == second:
+        second = second[1:] + second[:1]
     description = dict(batch=identity, pool=len(pool), targets_sha256=digest(targets), indices=[first, second],
                        selected=[targets[i] for i in first], settings=asdict(SETTINGS), initial_adam_state="empty")
     return description, [[pool[i] for i in indices] for indices in (first, second)]

@@ -201,7 +201,7 @@ def _observe_replay(model, row):
 @torch.enable_grad()
 def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, leaf_batch_size=1,
                      check_behavior=False, timing=None, activation_checkpointing=True, verify_moves=None,
-                     prepared=None, reuse_root=False):
+                     prepared=None, reuse_root=False, observe=None):
     """Accumulate at fixed weights. Verification records each move and stops before Adam."""
     if verify_moves is not None and (not check_behavior or len(verify_moves) != len(samples)):
         raise ValueError("verification requires the initial behavior check and one row per sample")
@@ -258,6 +258,8 @@ def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, l
                           else replay_prepared(prepared[i], model, **options))
             if timing is not None:
                 finish_interval("replay_seconds", started)
+            if observe is not None:
+                observe(sample, replay)
             ratios = replay.ratios.detach()
             deviation = (ratios - 1).abs()
             if row is not None:

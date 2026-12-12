@@ -123,3 +123,18 @@ and update_owner timings with cold/warm cache counters. Ran .venv/bin/python
 (6 passed in 52.29 s). This includes partial groups, two passes, fresh state,
 sizes 1–16, eviction and OOM. Next gate the screen with serial evidence, time
 the finalists separately, persist each result and generate the report.
+
+### Light 3 · numerical screen, profiling and reporting
+
+Ran the CLI plan, two-endgame collect, replay --fixture-moves 2 --repeats 2
+and report on /private/tmp/ppo2-light-smoke-{input,result}. All seven settings
+passed both steps against the serial oracle. Frozen error 8.88e-16. Prepared
+2.322 s vs compressed-8 2.697 s median. Tiny groups cannot rank real sizes.
+The second shuffle happened to repeat its two-element order, so rotate it when
+a nontrivial fixture permutation is identical. Added component and memory tables.
+The first broad test run exposed missing mock pass timings. Corrected the mock,
+then ran tests/test_ppo2_light.py (9 passed in 24.51 s), including interrupted
+collection, interrupted screen and report-only reuse. A dry CUDA plan with
+--real --repeats 3 declares 42 disposable updates, zero executed by plan.
+Next run final six-move P smoke, rerun focused regression, check input hashes
+and record evidence and operator commands. Linux and CUDA remain pending.

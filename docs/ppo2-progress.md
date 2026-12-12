@@ -68,3 +68,19 @@ both accelerated imports. A verified fork ignored the broken successor, preserve
 the source and matched the independent continuation including model, moments,
 counters, order and RNG. Runtime and checkpoint corruption were rejected.
 Use docs/ppo2-runpod.md for the CLI. Next finish preflight, benchmarks, and regression.
+
+## 6. Benchmark, deterministic operations and regression
+
+The larger CPU verification completed. See ppo2-parity.json for all 33,430
+decisions and both 128+16 passes. All 215 gradient tensors matched exactly.
+The CPU preflight passed and 41 focused tests passed, including all four
+same-mode cross-rollout continuations and an injected failure after mutating Adam.
+The original suite reported 1,945 passed, one CUDA skip and five legacy Linux
+self-play failures on macOS. Temporary tools under /private/tmp/ppo2-macos-tools
+resolved three. Two hit Bash 3.2 empty-array handling. No Bash download or system
+changes. Per owner direction, defer Linux tests to Runpod. See ppo2-runpod.md.
+
+Ran 20 short trials (five variants, one excluded warmup and three measured).
+ppo2-cpu-results.json has all measurements. Timings overlap and other tests
+shared this host. Keep current/prepared. CUDA, Linux, paid cost and full-game
+benchmarks remain open. No GPU rental, publication or production training.

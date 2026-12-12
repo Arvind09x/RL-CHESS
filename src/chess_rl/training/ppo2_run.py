@@ -155,6 +155,9 @@ def run(root, checkpoint, opts, rollouts, *, fork_from=None, through=0, sha=P_SH
             _write(root / "rollouts.json", spec["run"])
             _write(manifest, spec | {"parent": parent})
         try:
+            if opts.trainer == "vectorized" and opts.device == "cuda:0":
+                from .ppo2_gate import check_operations
+                check_operations(opts.device)
             return _advance(root, checkpoint, sha, opts, rollouts)
         except Exception as exc:
             _write(root / "failure.json", dict(error=type(exc).__name__, detail=str(exc),

@@ -121,3 +121,95 @@ in a separate new directory with no PPO-2 modules required.
 Evaluate chosen rollout endpoints against P with the same held-out openings,
 reversed colors, fixed search and paired uncertainty. No evaluation of a trained
 PPO-2 model is implied by the engineering fixtures.
+
+## Measuring an actual rollout
+
+The benchmark runs separate fresh directories for each mode, excludes the
+first trial of each and warms both network shapes before each measured launch.
+It checks the complete numerical trace digest, source and runtime before
+reporting medians. A failed comparison stops the benchmark. Use an empty
+benchmark root and reserve space for every trial. Default fixtures are short
+endgames. A full trial is one standard-start rollout from P, with the same
+48 games, learning settings, shape and two passes for each implementation.
+Full benchmarks are substantial paid work. Run them only after the fixture
+gates, on an otherwise idle machine.
+
+```bash
+"$PY" -B scripts/benchmark_ppo2.py runs/benchmarks/ppo2-short --device cuda:0 --dense --repeats 3
+# When ready, supply the actual hourly rental price.
+"$PY" -B scripts/benchmark_ppo2.py runs/benchmarks/ppo2-full --device cuda:0 \
+  --full --repeats 3 --microbatch 1 --hourly-rate "$HOURLY_RATE"
+```
+
+The full command runs 16 separate rollouts including warmups. Budget for all
+16 even though only 12 count towards medians. No checkpoints or traces are
+deleted. The report in results.json includes per-trial timings and estimates
+for ten rollouts at the measured pace. Game lengths may change during training.
+The four-hour target requires 1,440 seconds or less per rollout on average.
+Choose the faster combination only if the full timing improvement exceeds
+trial variation and recovery, numerical and hardware gates all pass.
+
+Elapsed seconds include setup inside the run, journal checks, both passes,
+checkpoint writes and durable boundaries. Per-pass minibatch timings exclude
+checkpoint publication. Cold preparation is first-pass exposed wait including
+worker startup for vector replay, or preparation wall time for prepared replay.
+Worker CPU work can overlap training. Owner and largest child peak RSS are
+separate high-water marks. On Linux the benchmark also samples summed process
+tree RSS every 200 ms, which can double-count shared pages and miss short spikes.
+VRAM means peak allocated PyTorch bytes. Allocator reserves, CUDA context and
+other processes require additional headroom. Disk is logical file size at the
+end of training. CPU timings do not establish GPU throughput or cost.
+
+## Linux regression gate
+
+On the target host, before any production rollout, run the existing tests with the
+pinned environment. Use Linux Bash 5, GNU coreutils, util-linux flock and a
+mounted /proc. Confirm one visible GPU and ample scratch disk. The five original
+macOS failures were all in test_selfplay_rounds.py. Rerun the complete file and
+then the suite, including the real CUDA pipeline. A GPU skip leaves that gate open.
+
+```bash
+"$PY" -m pytest -q tests/test_selfplay_rounds.py
+"$PY" -m pytest -q
+```
+
+## Local evidence and decision
+
+Keep **current/prepared** as the default. A fixed 48-endgame collection produced
+144 real moves. Current and scaled journals matched exactly. At 16 rows, mean
+fill was 11.86 and 15.80 respectively. The two schedules took 22.29 and 18.14 s
+inside collection in a single comparison. On these same journals, all 33,430
+decisions passed frozen verification with maximum error 8.88e-16. Replay used
+one move at a time. All 215 gradient tensors matched exactly for 128 and 16 moves
+in each pass, and Adam state and parameters passed the strict tensor comparison.
+See [the comparison](ppo2-parity.json).
+
+The [CPU measurements](ppo2-cpu-results.json) are from an 8-logical-CPU,
+16 GiB Mac with other tests running. Each trial used two complete three-ply
+endgames from P. A six-move rollout exercises the pipeline but cannot saturate
+either collector. Times below are independent medians in seconds after warmup.
+Ranges overlap. No hardware or production speedup has been established.
+
+| Collector and trainer | Collection | Two-pass training | End to end | Trial range |
+|---|---:|---:|---:|---:|
+| Current, prepared | 11.89 | 11.96 | 23.93 | 20.04–29.57 |
+| Current, vectorized | 9.60 | 12.62 | 22.52 | 22.10–25.62 |
+| Scaled, prepared | 13.40 | 11.40 | 24.92 | 22.13–28.10 |
+| Scaled, vectorized | 10.05 | 11.49 | 21.66 | 17.68–27.81 |
+
+Compressed vector plans peaked at 510,575 bytes versus 4,362,926 dense.
+Current/vectorized median owner peak RSS was 1.35 GB compressed and 1.34 GB
+dense, too close to draw a host-memory conclusion on this small fixture.
+Keep compression on. The raw report includes both passes, checkpoint time,
+cold preparation, collection rate, fill, disk and child RSS. Aggregate process
+tree RSS, CUDA compatibility, peak VRAM, sustained throughput and rental cost
+are pending. Reproduce locally with the environment exports above and CPU venv.
+
+```bash
+PY=.venv/bin/python
+"$PY" -B scripts/ppo2_baseline.py runs/checks/ppo2-baseline
+"$PY" -B scripts/ppo2_probe.py  # optional older R1-mix pilot artifacts
+"$PY" -B scripts/check_ppo2_scale.py runs/checks/ppo2-scale-cpu
+"$PY" -B scripts/verify_ppo2.py runs/checks/ppo2-scale-cpu/scaled --workers 2 --microbatch 1
+"$PY" -B scripts/benchmark_ppo2.py runs/benchmarks/ppo2-cpu --dense --repeats 3
+```

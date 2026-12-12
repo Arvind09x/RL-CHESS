@@ -4,7 +4,7 @@ import sys
 import pytest
 import torch
 
-from chess_rl.selfplay import _read, _write
+from chess_rl.selfplay import _read
 from chess_rl.selfplay_campaign import _sha256
 from chess_rl.training import ppo2_run as driver, search_ppo
 from chess_rl.training.ppo2_run import Options, Schedule
@@ -58,6 +58,14 @@ def test_recovery_matrix(tmp_path, saved, schedule, trainer, monkeypatch):
         assert row["step"] == i and row["global_gradient_norm"] > 0
     payload = torch.load(last, weights_only=True)
     assert all(m["step"].item() == 2 for m in payload["training"]["optimizer"]["state"]["state"].values())
+    second = launch(tmp_path, saved, opts, 2)
+    assert diagnose(tmp_path, 2)["updates"] == 4
+    assert _read(second.parent / "training.json")["source_sha256"] == _sha256(last)
+    assert _read(second.parent / "training.json")["prior_optimizer_steps"] == 2
+    state = torch.load(second, weights_only=True)["training"]
+    assert state["progress"]["step"] == 4
+    assert all(m["step"].item() == 4 for m in state["optimizer"]["state"]["state"].values())
+
 
 
 def test_fork_after_suspect_rollout(tmp_path, saved, monkeypatch):
@@ -95,3 +103,25 @@ def test_fork_after_suspect_rollout(tmp_path, saved, monkeypatch):
         stream.write(b"corruption")
     with pytest.raises(ValueError, match="corrupt"):
         launch(tmp_path / "bad-sha", saved, current, fork_from=src, through=1)
+
+
+def test_uncertain_adam_failure_never_retries_in_memory(tmp_path, saved, monkeypatch):
+    opts = Options(device="cpu", trainer="vectorized", workers=0, recompute=True)
+    original = torch.optim.Adam.step
+    calls = []
+
+    def fail(opt, *a, **kw):
+        original(opt, *a, **kw)
+        calls.append(1)
+        raise torch.cuda.OutOfMemoryError("after parameter mutation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.optim.Adam, "step", fail)
+        with pytest.raises(torch.cuda.OutOfMemoryError, match="after parameter mutation"):
+            launch(tmp_path, saved, opts)
+    assert calls == [1]
+    assert not list(tmp_path.rglob("update-*.pt"))
+    assert not list(tmp_path.rglob("trained.json"))
+    assert _read(tmp_path / "failure.json")["error"] == "OutOfMemoryError"
+    last = launch(tmp_path, saved, opts)
+    assert torch.load(last, weights_only=True)["training"]["progress"]["step"] == 2

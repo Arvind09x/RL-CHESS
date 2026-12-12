@@ -1,0 +1,33 @@
+{
+  "microbatch": 1,
+  "rows": 16,
+  "frozen_decisions": 33430,
+  "max_frozen_error": 8.881784197001252e-16,
+  "steps": [
+    {
+      "parameter_tensors": 215,
+      "max_abs_gradient_difference": 0.0,
+      "epoch": 0,
+      "moves": 128
+    },
+    {
+      "parameter_tensors": 215,
+      "max_abs_gradient_difference": 0.0,
+      "epoch": 0,
+      "moves": 16
+    },
+    {
+      "parameter_tensors": 215,
+      "max_abs_gradient_difference": 0.0,
+      "epoch": 1,
+      "moves": 128
+    },
+    {
+      "parameter_tensors": 215,
+      "max_abs_gradient_difference": 0.0,
+      "epoch": 1,
+      "moves": 16
+    }
+  ],
+  "cache_peak": 11893985
+}

@@ -103,6 +103,8 @@ def main():
     parser.add_argument("--recompute", action="store_true")
     args = parser.parse_args()
     configure(args.device)
+    from chess_rl.training.ppo2_gate import check_operations
+    check_operations(args.device)
     sha = _sha256(args.checkpoint)
     ident = load_inference(args.checkpoint).checkpoint_id
     games = {p.name: load_completed_game(p, sha, ident) for p in sorted(args.folder.glob("game-*"))}

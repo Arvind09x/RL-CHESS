@@ -462,6 +462,8 @@ def _train(directory, games, identity, initial_checkpoint, source_sha256, settin
                     for i in indices:
                         if i not in cache:
                             cache[i] = prepare_move(samples[i].trace)
+                    if update is not None:
+                        timing["preparation_seconds"] = perf_counter() - started
                     options.update(prepared=[cache[i] for i in indices], reuse_root=replay_mode == "prepared-root")
                     if pass_index == 1:
                         for i in indices:

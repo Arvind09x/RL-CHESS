@@ -7,7 +7,7 @@ from chess_rl.adapter import make_state
 from chess_rl.search.ppo import record_move
 from chess_rl.search.real_evaluator import RealEvaluator
 from chess_rl.selfplay_campaign import _sha256
-from chess_rl.training.search_ppo import collect_game, game_samples, MoveSample, update_minibatch
+from chess_rl.training.search_ppo import collect_game, MoveSample, update_minibatch
 from chess_rl.training.ppo2_update import update_owner
 from chess_rl.training.vector_ppo import Preparation, vector_update
 from scripts.benchmark_search_ppo_replay import ADAM, TOLERANCE, compare_gradients, compare_losses

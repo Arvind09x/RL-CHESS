@@ -1,0 +1,101 @@
+{
+  "runtime": {
+    "python": "3.12.12",
+    "numpy": "2.5.3",
+    "torch": "2.8.0",
+    "platform": "macOS-27.2.1-arm64-arm-64bit",
+    "machine": "arm64",
+    "threads": 1,
+    "interop_threads": 1,
+    "deterministic": true,
+    "deterministic_warn_only": false,
+    "default_dtype": "torch.float32",
+    "matmul_precision": "highest",
+    "mkldnn": true
+  },
+  "plan": {
+    "checkpoint": {
+      "path": "artifacts/p-1m/step-090000.pt",
+      "sha256": "cf7442ee28969d7d93f5ab37a4829400f2c73efb319b6b08a1717d7adfe26dd2"
+    },
+    "device": "cpu",
+    "max_active_games": 24,
+    "execution": {
+      "mode": "batched",
+      "workers": 5,
+      "games_per_worker": 5,
+      "batch_size": 16,
+      "max_wait_ms": 20.0,
+      "timeout_seconds": 120.0,
+      "flush_policy": "all-waiting-or-deadline-v1",
+      "implementation": "selfplay-batching-v1",
+      "padding": "standard-start-fixed-shape-v1"
+    }
+  },
+  "job": {
+    "game_id": "game-001",
+    "seed": 2683853132776397220,
+    "initial_fen": "7k/8/8/8/8/8/R7/K7 w - - 97 15",
+    "history_complete": false
+  },
+  "beta": 0.2,
+  "sample_plies": 30,
+  "settings": {
+    "shuffle_seed": 2303,
+    "batch_size": 128,
+    "leaf_batch_size": 16,
+    "learning_rate": 1e-05,
+    "clip_epsilon": 0.2,
+    "value_weight": 1.0,
+    "gae_lambda": 0.95
+  },
+  "moves": 3,
+  "winner": null,
+  "ending": "FIFTY_MOVES",
+  "trace_digest": "e0b3f385c4a51e7232fc29c548bbb9a488f8166378e2b663743fb8e795665da4",
+  "updates": [
+    {
+      "decisions": 696,
+      "max_abs_ratio_deviation": 8.881784197001252e-16,
+      "max_ratio": 1.0000000000000009,
+      "min_ratio": 0.9999999999999991,
+      "move_indices": [
+        1,
+        2,
+        0
+      ],
+      "moves": 3,
+      "outcome_loss": 0.7648133436838785,
+      "outcome_value_head_grad_norm": 15.007999896705241,
+      "pass_index": 0,
+      "ppo_loss": 0.17863287000606443,
+      "ppo_value_head_grad_norm": 0.14638515705914099,
+      "ratios_outside": 0,
+      "step": 1,
+      "sum_abs_ratio_deviation": 4.2299497238218464e-14,
+      "terms_changed": 0
+    },
+    {
+      "decisions": 696,
+      "max_abs_ratio_deviation": 0.7654958999536083,
+      "max_ratio": 1.7654958999536083,
+      "min_ratio": 0.7280690020810369,
+      "move_indices": [
+        1,
+        0,
+        2
+      ],
+      "moves": 3,
+      "outcome_loss": 0.5381554067134857,
+      "pass_index": 1,
+      "ppo_loss": 0.17806932776355291,
+      "ratios_outside": 44,
+      "step": 2,
+      "sum_abs_ratio_deviation": 34.937993195832036,
+      "terms_changed": 18
+    }
+  ],
+  "first_preserved": true,
+  "collection_seconds": 5.962699541938491,
+  "training_including_resume_seconds": 5.083302042097785
+}

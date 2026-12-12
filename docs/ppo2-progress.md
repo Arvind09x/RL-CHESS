@@ -1,0 +1,25 @@
+# PPO-2 local engineering log
+
+Branch `codex/ppo2-runpod` starts at clean e49a32b930860fab759fc47dbe5d0bce071fe533.
+The task specification is ~/Downloads/PPO-2-Agent-Handoff.md. Work only in Desktop/RL-Chess.
+No publication, GPU rental, pruning or full experiment. Preserve old commands and data.
+For resumption, read this file and git log, then continue the first unfinished item. Use
+`export PYTHONPATH=src:. OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1`
+and .venv/bin/python -B. Keep each verified milestone in a separate commit.
+
+1. Baseline frozen. P hash verified. No CUDA here. No companion Python probe found.
+2. Vectorize chronological replay. Verify against independent serial replay.
+3. Ordered bounded CPU preparation and training microbatches. Compare full updates.
+4. Independent scaled collection. Verify matching traces and interruption.
+5. Isolated launcher, strict recovery and boundary fork. Verify all combinations.
+6. Benchmark, preflight, runbook, full regression and local decision. GPU gates pending.
+
+Preserve deterministic FP32, FP64 search, recorded padding shape, separate WDL, full
+gradients, ratio error <= 1e-6, tensor atol 1e-6 and rtol 1e-5. Current/prepared stays default.
+
+## Baseline verification
+
+Ran scripts/ppo2_baseline.py twice with new directories in /private/tmp. Only the
+two wall timings differed from docs/ppo2-baseline.json. The same three real moves,
+696 decisions, both passes and preserved first checkpoint reproduced from P.
+The baseline suite started before any code changes, log /private/tmp/ppo2-baseline.log.

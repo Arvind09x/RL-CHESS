@@ -1,11 +1,46 @@
 # PPO-2 on one GPU
 
-Use current collection and prepared replay until the candidate passes on the target GPU.
-All new commands use separate directories. No changes are needed to PPO-1, Slurm,
-the legacy trainer, supervised training or evaluation. The original CLI still defaults
-to reference replay. Its prepared-root mode is experimental and excluded here.
+PPO-1, Slurm, supervised training and evaluation remain independent. The original
+CLI still defaults to reference replay. Its prepared-root mode is experimental and
+excluded here.
 
-## Environment
+## Start with the sampled benchmark
+
+Keep **current collection + prepared replay**. The [CPU report](ppo2-light-cpu.md)
+covers short endgames only. Linux, CUDA, full games, cost and production acceptance
+are pending. Use the local `codex/ppo2-runpod` checkout with Git metadata and
+the separately staged P checkpoint. Work from its repository root.
+
+### Local smoke test
+
+The default command prints a plan without opening P, configuring CUDA, creating
+files or collecting games. Choose fresh sibling directories outside training
+runs and existing journals. The following collects two endgames once and times
+two passes on six real moves. No optimizer checkpoints are written.
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD"
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+PY=.venv/bin/python
+LIGHT=scripts/benchmark_ppo2_light.py
+D=runs/benchmarks/light-cpu
+"$PY" -B "$LIGHT" plan --input "$D-input" --output "$D-results"
+"$PY" -B "$LIGHT" collect --input "$D-input"
+"$PY" -B "$LIGHT" replay --input "$D-input" --output "$D-results" --repeats 2
+"$PY" -B "$LIGHT" report --input "$D-input" --output "$D-results"
+cat "$D-results/summary.md"
+```
+
+Use `--fixture-moves 2` on replay for a shorter check in a new output.
+For an interrupted collection, repeat collect with `--resume`. To audit an
+already completed collection, repeat collect with `--reuse`. Replay itself
+is explicit reuse. Repeat its identical command to resume. Report requires
+completed trials and runs no updates. Keep the original device and runtime.
+A change in actual source, settings, P, queue, row shape, seeds, outcomes or
+journal bytes must stop reuse. Old unsealed directories lack a source binding.
+Keep them read-only. Never put benchmark output in a production lineage.
+
+## Later GPU session · environment
 
 Use a clean checkout of this branch with Git metadata on Linux x86-64. Put the
 verified P artifact under artifacts/p-1m. Use a local filesystem supporting hard
@@ -25,6 +60,9 @@ PY=.venv-cuda-cu128/bin/python
 "$PY" -B scripts/gpu_preflight.py --device cuda:0
 ```
 
+Setup pins Python 3.12.12, Torch 2.8.0+cu128 (CUDA 12.8), NumPy 2.5.3 and
+chess 1.11.2. Use the repository lock and the existing driver.
+
 The target is one RTX PRO 6000 Blackwell with 96 GB VRAM, 16 vCPUs and at least
 128 GB host RAM. These are planning figures. GPU minima and peak VRAM remain
 unmeasured. At 4,992 real moves per rollout, 2 × ceil(4,992 / 128) = 78 checkpoints.
@@ -33,33 +71,131 @@ checkpoints alone. Add journals, setup, benchmarks, fork copies, temporary files
 and headroom for longer games. Measure the first rollout before continuing.
 Do not prune intermediate checkpoints. Keep rollout endpoints for evaluation.
 
-## Validation on each new runtime
+## Later GPU session · validation and collection
 
-Use `PY=.venv/bin/python` and `--device cpu` locally. The launcher defaults to a
-bounded two-endgame fixture, with six real moves in the local P run. Production
-and full benchmarks use 48 complete standard-start games per rollout.
+After preflight run the [Linux regression gate](#linux-regression-gate) below.
+Check all four paths before the single collection. The scale check is separate.
+It runs the same 48 short endgames twice and records trace agreement, mean rows,
+moves/s and the time between the 32nd and last game completion timestamps in
+`scale.json`. The schedules use five workers with 24 active games and twelve
+workers with four slots each. Both use 16 inference rows.
 
 ```bash
 for pair in current-prepared current-vectorized scaled-prepared scaled-vectorized; do
   "$PY" -B scripts/run_ppo2.py --purpose fixture --directory runs/checks/"$pair" \
     --collector "${pair%-*}" --trainer "${pair#*-}" --device cuda:0
 done
-"$PY" -B scripts/check_ppo2_scale.py runs/checks/scale48 --device cuda:0
+"$PY" -B scripts/check_ppo2_scale.py runs/checks/scale48 --rows 16 --device cuda:0
+LIGHT=scripts/benchmark_ppo2_light.py
+I=runs/benchmarks/light-gpu-input
+O=runs/benchmarks/light-gpu-results
+"$PY" -B "$LIGHT" plan --real --device cuda:0 --input "$I" --output "$O" --repeats 3
+```
+
+Only after deciding to spend the time on **48 complete standard starts**, run
+the next command once. Collection freezes P, uses rollout-zero seeds and
+stops at a sealed manifest. Do not call the combined rollout launcher here.
+
+```bash
+"$PY" -B "$LIGHT" collect --real --device cuda:0 --input "$I"
+```
+
+Use only the applicable recovery command. A resumed collection reports the last
+invocation separately and omits projections that require uninterrupted timing.
+
+```bash
+# Only after interruption
+"$PY" -B "$LIGHT" collect --real --device cuda:0 --input "$I" --resume
+# Only to verify an existing completed input
+"$PY" -B "$LIGHT" collect --real --device cuda:0 --input "$I" --reuse
+```
+
+### Replay only
+
+```bash
+"$PY" -B "$LIGHT" replay --real --device cuda:0 --input "$I" --output "$O" --repeats 3
+"$PY" -B "$LIGHT" report --real --device cuda:0 --input "$I" --output "$O"
+cat "$O/summary.md"
+if [[ -n "${HOURLY_RATE:-}" ]]; then
+  "$PY" -B "$LIGHT" report --real --device cuda:0 --input "$I" --output "$O" --hourly-rate "$HOURLY_RATE"
+fi
+```
+
+The screen computes per-color GAE on **all** completed games before taking the
+first shuffled 128 moves. It saves both index orders, game/ply IDs and target
+hash in `screen.json`. Each trial starts with P, seed 2303 and empty Adam.
+The second pass permutes the same moves with updated weights, moments and cache.
+Partial fixture groups use the actual move count. Each pass makes one Adam step.
+
+With three repeats, a successful fresh run costs **42 disposable sampled updates**.
+Two build a serial reference. Seven two-pass verification warmups check prepared,
+compressed at 1/2/4/8/16 and dense at the fastest passing compressed size.
+Seven clean two-pass screens select one challenger. Three alternating pairs
+then time only prepared and that challenger. Updated conditionals are replayed
+at the exact candidate weights if they differ from serial. These forward checks
+add no Adam steps. An interruption can require rebuilding the in-memory reference.
+The CUDA operator guard runs before accelerated verification.
+
+Results include checksummed trial JSON, `results.json` and `summary.md`.
+The JSON files use the repository's content and SHA-256 envelope. Compare ranges
+as well as medians. A failed baseline or finalist invalidates the comparison.
+Review every failure. Keep failed trials and use a fresh output to retry.
+The screen uses two preparation workers, prefetch four and a 2 GiB vector cache.
+For sensitivity tests set `--workers`, `--prefetch` and `--cache-mib` on replay.
+Use a fresh output with the same sealed input. Pool startup and shutdown are
+timed. Preparation CPU work may overlap training. Instrumented forward and
+backward timings include different bookkeeping by trainer. Use the clean
+paired times for rankings. Peak owner RSS is a process lifetime high-water
+mark. Sampling can miss short peaks. The projection scales the two-pass
+sample by rollout moves / 128, adds measured collection once, then multiplies
+by ten for the experiment. Checkpoint writes, host setup, verification,
+evaluation and recovery are excluded. Measure these before budgeting. A
+sample fitting in cache cannot establish full-rollout warm throughput.
+
+### Optional independent collector comparison
+
+The other collector has only fixture timings by default. Choosing scaled as
+the only real collector requires `--collector scaled` throughout. To compare
+both on real data after a current collection, the following **costs another
+48 games**. Skip it unless separately authorized.
+
+```bash
+J=runs/benchmarks/light-gpu-scaled
+"$PY" -B "$LIGHT" collect --real --device cuda:0 --collector scaled --input "$J"
+"$PY" -B "$LIGHT" compare --real --device cuda:0 --input "$I" --other "$J"
+```
+
+### Separate acceptance before production
+
+Do this only for a passing candidate on the target host. The example checks
+compressed microbatch 1. Substitute the selected size and add `--dense` only
+for dense. This expensive verifier covers **all** recorded moves and both
+passes, including any partial final minibatch. It never recollects games.
+
+```bash
+"$PY" -B scripts/verify_ppo2.py "$I" --device cuda:0 --microbatch 1 --workers 2 --batch-size 128
+```
+
+Confirm frozen ratio error at most 1e-6, ordered conditional and root visit
+agreement, losses, clipping counts, gradients, parameters, Adam moments and
+step counters at atol 1e-6 and rtol 1e-5. Require deterministic FP32, FP64
+search, separate outcome forward and the exact recorded shape. Preserve all
+outliers. Repeat interruption and recovery checks before adopting a faster
+setting. If timings overlap or any required validation is incomplete, retain
+current/prepared. A separate collection or production launch always needs its
+own decision. The benchmark never promotes a checkpoint.
+
+The original full fixture sweep remains available separately. Start at one
+move and increase only while VRAM and parity permit. The verifier uses fresh
+Adam from P. For other rollouts supply their exact collection checkpoint with
+`--checkpoint`. Keep old checkouts for existing runs bound to their revision.
+
+```bash
 for n in 1 2 4 8 16; do
   "$PY" -B scripts/verify_ppo2.py runs/checks/scale48/scaled --device cuda:0 \
     --microbatch "$n" --workers 2
 done
 ```
-
-Start with one move. Increase only while VRAM and parity permit. The scale fixture
-has 48 short complete games with overlapping inference. Repeat the paired check
-on representative real journals from P before adopting a candidate. For other
-rollouts supply the exact collection checkpoint with --checkpoint. The verifier
-uses fresh Adam for comparisons from P. It checks every frozen decision, serial
-and prepared conditionals at changed weights, clipping counts, losses, every
-gradient, updated weights, moments and counters across two passes. Acceptance
-requires maximum frozen error at most 1e-6 and tensor atol 1e-6, rtol 1e-5.
-Do not drop outliers, disable determinism or change the shape of old traces.
 
 ## Launch and recovery
 
@@ -122,7 +258,7 @@ Evaluate chosen rollout endpoints against P with the same held-out openings,
 reversed colors, fixed search and paired uncertainty. No evaluation of a trained
 PPO-2 model is implied by the engineering fixtures.
 
-## Measuring an actual rollout
+## Optional original full benchmark
 
 The benchmark runs separate fresh directories for each mode, excludes the
 first trial of each and warms both network shapes before each measured launch.
@@ -173,7 +309,7 @@ then the suite, including the real CUDA pipeline. A GPU skip leaves that gate op
 "$PY" -m pytest -q
 ```
 
-## Local evidence and decision
+## Earlier local evidence and decision
 
 Keep **current/prepared** as the default. A fixed 48-endgame collection produced
 144 real moves. Current and scaled journals matched exactly. At 16 rows, mean

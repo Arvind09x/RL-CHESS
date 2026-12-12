@@ -138,3 +138,60 @@ collection, interrupted screen and report-only reuse. A dry CUDA plan with
 --real --repeats 3 declares 42 disposable updates, zero executed by plan.
 Next run final six-move P smoke, rerun focused regression, check input hashes
 and record evidence and operator commands. Linux and CUDA remain pending.
+
+### Light 4 · local handback
+
+Milestones are 8fe210b (collection), 9e66d24 (sampling) and bc35795 (screen).
+For the final documentation commit use git log -1 -- docs/ppo2-light-cpu.md.
+All seven earlier commits remain in history. The original full benchmark,
+run_ppo2.py, B200 job files and default current/prepared path remain available.
+The original search-PPO command and the completed-rollout fork are in
+[the guide](ppo2-runpod.md#launch-and-recovery). Earlier runs are revision-bound.
+Keep their matching checkout.
+
+Reproduction from the repository root with the exports at the top of this log
+and fresh directories (the paths here contain the actual local evidence):
+
+```bash
+PY=.venv/bin/python
+L=scripts/benchmark_ppo2_light.py
+D=/private/tmp/ppo2-light-final
+"$PY" -B "$L" plan
+"$PY" -B "$L" collect --input "$D-input"
+"$PY" -B "$L" replay --input "$D-input" --output "$D-result" --repeats 2
+"$PY" -B "$L" report --input "$D-input" --output "$D-result"
+"$PY" -B "$L" replay --input "$D-input" --output "$D-result" --repeats 2
+"$PY" -B "$L" collect --input "$D-input" --reuse
+"$PY" -B "$L" collect --input "$D-scaled" --collector scaled
+"$PY" -B "$L" compare --input "$D-input" --other "$D-scaled"
+```
+
+All 11 checksummed trial records matched the [raw report](ppo2-light-cpu.json).
+The second replay and report ran zero updates. Both fixture schedules matched.
+On six moves, prepared 5.606 s and compressed-8 5.386 s median ranges overlap.
+[Measured CPU evidence](ppo2-light-cpu.md) includes component timings, cache
+sizes and limits. Keep current/prepared. The old and fresh 48-endgame inputs
+passed read-only audit and cross-comparison. Sampling 128 of 144 real moves
+included 48 games each time. Full target digest in all four pools was
+f49085c244d7d98cf149f4160dc5d1e84a5ab9ed6283353842a1d59fcc7814e1.
+Checked the cost formula with synthetic numbers only. No GPU estimate.
+
+Verified P and the 480 original files with shasum -a 256 and shasum -a 256 -c
+/private/tmp/ppo2-light-before.sha. All 13 new input files matched
+/private/tmp/ppo2-light-final-original.sha after replay and reporting. The
+list digest was 907c20b97c28ffcca872563d1eca08bdfd2b00dc39ae965895ab52b00f968cfc.
+All 49 B200 sbatch scripts and the runbook's 16 shell blocks passed bash -n.
+
+Final regression **97 passed in 582.59 s** on macOS CPU, no skips or failures.
+
+```bash
+.venv/bin/python -B -m pytest -q -p no:cacheprovider tests/test_ppo2_*.py \
+  tests/test_prepared_ppo.py tests/test_search_ppo*.py tests/test_ppo_drift.py tests/test_batching_job.py
+```
+
+No local benchmark steps remain. Next, only after owner authorization for a
+GPU host, follow [the Runpod guide](ppo2-runpod.md#later-gpu-session--environment)
+for pinned CUDA setup, preflight, Linux regression (including five historical
+macOS self-play failures and the CUDA skip), four fixtures and the 16-row scale
+check. The real collection, acceptance, costs and production remain unmeasured.
+No infrastructure rental, publication, uploads or production training.

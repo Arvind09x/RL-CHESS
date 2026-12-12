@@ -23,3 +23,11 @@ Ran scripts/ppo2_baseline.py twice with new directories in /private/tmp. Only th
 two wall timings differed from docs/ppo2-baseline.json. The same three real moves,
 696 decisions, both passes and preserved first checkpoint reproduced from P.
 The baseline suite started before any code changes, log /private/tmp/ppo2-baseline.log.
+
+## 2. Vector arithmetic
+
+Three serial comparison tests passed (tests/test_ppo2_vector.py). Checked terminal
+revisits, a forced draw, mate, promotion, both signs, updated weights and recomputation.
+An initial zero gradient where the serial actor had no value dependency was fixed by
+removing that dependency for terminal-only trees. CUDA uses ordered addition across
+edges instead of floating point cumsum. Hardware verification remains required.

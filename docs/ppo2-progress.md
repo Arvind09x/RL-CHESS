@@ -92,3 +92,25 @@ decisions passed frozen replay (8.88e-16 maximum). Mean fill 23.43, maximum
 28. Stop the local shape sweep here. Results and commands are in ppo2-runpod.md.
 The branch is local. The next work is the owner's Runpod phase, beginning with
 the pinned Linux test suite and device preflight before production or projections.
+
+## Lightweight benchmark · 12 December 2026
+
+Starting at clean a41cf3d on codex/ppo2-runpod. The local P SHA-256 matches
+the pinned value in ppo2-runpod.md. Saved the pre-work SHA-256 list for all
+480 files under /private/tmp/ppo2-scale48 to /private/tmp/ppo2-light-before.sha
+(list digest c59c0e6859c778c6dba3a03a2d4fd2a2c51df486f7fc55ae2834439636e9af48).
+Use the exports at the top of this log. No real collection, paid work,
+production training or publication. Next implement collection and sealed input
+validation, then sampled updates, verification and reporting, then regression
+and the operator guide.
+
+### Light 1 · collection only
+
+Ran scripts/benchmark_ppo2_light.py collect --input /private/tmp/ppo2-light-first
+and repeated with --reuse. Six moves, 5.316 seconds. Duplicate collection,
+missing input and changed source refused. A fresh scripts/check_ppo2_scale.py
+/private/tmp/ppo2-light-scale matched 48 games and 144 moves at 16 rows.
+Current vs scaled measured 8.96 vs 10.41 moves/s, mean fill 11.81 vs 15.88,
+last 16 completion span 0.225 vs 0.162 s. One fixture trial only. No
+standard starts. Seals bind actual source content, so use new fixtures after
+code changes. Next implement deterministic sampling and two-pass timing.

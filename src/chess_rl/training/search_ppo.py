@@ -85,8 +85,12 @@ def _game_records(directory, settings, state, *, evaluator, on_move):
     batch_size = None
     if "execution" in settings:
         execution = settings["execution"]
-        batch_size = Execution.from_dict(execution["queue"]).batch_size
-        if execution["runtime"]["batch_size"] != batch_size:
+        dispatch = Execution.from_dict(execution["queue"]).batch_size
+        runtime = execution["runtime"]
+        batch_size = runtime.get("network_rows", dispatch)
+        if (type(batch_size) is not int or batch_size < dispatch or runtime["batch_size"] != batch_size
+                or ("network_rows" in runtime) != ("dispatch_rows" in runtime)
+                or runtime.get("dispatch_rows", dispatch) != dispatch):
             raise ValueError("recorded runtime and queue batch sizes disagree")
     initial_fen, seed, beta = settings["initial_fen"], settings["seed"], settings["beta"]
     schedule = settings.get("move_temperature")
@@ -362,16 +366,19 @@ def batch_identity(games):
 
 
 def train_batch(directory, games, initial_checkpoint, source_sha256, settings, *, stop_after_updates=None,
-                verify_first=None, previous_update=None, retain=False, replay_mode="reference", update=None):
+                verify_first=None, previous_update=None, retain=False, replay_mode="reference", update=None,
+                execution_identity=None):
     """Pool in game ID and ply order. With a verification dict, check only the frozen first batch."""
     if not games or not all(isinstance(key, str) and key for key in games):
         raise ValueError("a batch requires named games")
     return _train(directory, sorted(games.items()), batch_identity(games), initial_checkpoint,
-                  source_sha256, settings, stop_after_updates, verify_first, previous_update, retain, replay_mode, update)
+                  source_sha256, settings, stop_after_updates, verify_first, previous_update, retain, replay_mode, update,
+                  execution_identity)
 
 
 def _train(directory, games, identity, initial_checkpoint, source_sha256, settings, stop_after_updates,
-           verify_first=None, previous_update=None, retain=False, replay_mode="reference", update=None):
+           verify_first=None, previous_update=None, retain=False, replay_mode="reference", update=None,
+           execution_identity=None):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     pooled = games[0][0] is not None
@@ -406,6 +413,10 @@ def _train(directory, games, identity, initial_checkpoint, source_sha256, settin
         raise ValueError("unknown replay mode")
     if replay_mode != "reference":
         run["replay_mode"] = replay_mode
+    if execution_identity is not None:
+        run["ppo2_execution"] = execution_identity
+        if any(g.collection_batch_size != settings.leaf_batch_size for _, g in games):
+            raise ValueError("replay must use the recorded network shape")
     cache = {}
     if retain:
         run["retain_activations"] = True

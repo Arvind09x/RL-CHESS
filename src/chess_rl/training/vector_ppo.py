@@ -101,10 +101,10 @@ class Preparation:
             yield sample, plan
 
 
-def replay_group(model, group, rows, recompute, *, checks=None, reuse_tables=False):
+def replay_group(model, group, rows, recompute, *, checks=None, reuse_tables=False, fills=None):
     if recompute and (reuse_tables or checks is not None):
         raise ValueError("focused replay requires retained activations")
-    outputs = _replay_group(model, group, rows, recompute, checks)
+    outputs = _replay_group(model, group, rows, recompute, checks, fills)
     if not reuse_tables:
         return outputs
     with replay_tables(model):
@@ -112,13 +112,13 @@ def replay_group(model, group, rows, recompute, *, checks=None, reuse_tables=Fal
         return iter(list(outputs))
 
 
-def _replay_group(model, group, rows, recompute, checks):
+def _replay_group(model, group, rows, recompute, checks, fills):
     """Network calls may span move boundaries. Only the last call needs suffix padding."""
     if any((sample.collection_batch_size or 1) != rows for sample, _ in group):
         raise ValueError("replay must use the recorded network shape")
     features = np.concatenate([plan.decode() for _, plan in group])
     legal = tuple(ids for _, plan in group for ids in plan.legal_ids)
-    p, v = network(model, features, legal, rows, recompute, checks=checks)
+    p, v = network(model, features, legal, rows, recompute, checks=checks, fills=fills)
     asynchronous = checks is not None
     node = edge = 0
     for sample, plan in group:
@@ -147,6 +147,7 @@ def vector_update(model, optimizer, samples, *, preparation, microbatch, leaf_ba
     error = actor_sum = outcome_sum = 0.
     total, minimum, maximum = 0., float('inf'), 0.
     rows = leaf_batch_size
+    groups = []
     scope = torch.profiler.record_function if profile_ranges else nullcontext
     start = perf_counter()
     try:
@@ -156,8 +157,9 @@ def vector_update(model, optimizer, samples, *, preparation, microbatch, leaf_ba
             losses, diagnostics = [], []
             checks = [] if reduce_sync else None
             with scope("ppo2.forward"):
+                fills = []
                 outputs = replay_group(model, group, rows, activation_checkpointing,
-                                       checks=checks, reuse_tables=reuse_tables)
+                                       checks=checks, reuse_tables=reuse_tables, fills=fills)
                 for sample, replay, outcome in outputs:
                     if observe:
                         observe(sample, replay)
@@ -175,6 +177,9 @@ def vector_update(model, optimizer, samples, *, preparation, microbatch, leaf_ba
                         diagnostics.append(row)
                     else:
                         diagnostics.append(row.tolist())
+                if rows == 264 and len(group) <= 4 and len(fills) > 2:
+                    raise ValueError("more than two search calls for at most four moves")
+                groups.append(dict(moves=len(group), fills=fills))
                 if reduce_sync:
                     # One host read per group, including every raw-logit/support
                     # check. Keep summation on the host in original move order.
@@ -206,7 +211,11 @@ def vector_update(model, optimizer, samples, *, preparation, microbatch, leaf_ba
             raise ValueError("missing or nonfinite parameter gradient")
         # Never retry an uncertain Adam step. A failure aborts to the durable cursor.
         optimizer.step()
-        timing.update(vector_seconds=perf_counter() - start, cache_peak_bytes=preparation.peak,
+        calls = sum(len(g["fills"]) for g in groups)
+        positions = sum(sum(g["fills"]) for g in groups)
+        timing.update(network_rows=rows, search_calls=calls, search_positions=positions,
+                      padding_rows=calls * rows - positions, microbatches=groups, outcome_calls=len(samples),
+                      vector_seconds=perf_counter() - start, cache_peak_bytes=preparation.peak,
                       cache_hits=preparation.hits, cache_misses=preparation.misses,
                       cache_evictions=preparation.evictions, prepared_bytes=preparation.prepared_bytes,
                       preparation_worker_seconds=preparation.seconds, preparation_wait_seconds=preparation.wait_seconds)

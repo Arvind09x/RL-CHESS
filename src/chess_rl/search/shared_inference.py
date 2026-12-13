@@ -69,4 +69,4 @@ class FrozenOwner:
             raise ValueError("invalid frozen network logits or legal support")
         torch.cat((logp.exp(), wdl.softmax(dim=1)), dim=1, out=self.device_output)
         self.output.copy_(self.device_output)
-        return self.output.numpy()
+        return self.output[:len(rows)].numpy()

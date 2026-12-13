@@ -5,6 +5,7 @@ import hashlib
 from multiprocessing import get_context
 from multiprocessing.connection import wait
 from time import monotonic
+from statistics import median
 import traceback
 
 from chess_rl.adapter import make_state
@@ -70,16 +71,19 @@ def collect_fast(directory, plan, jobs, *, beta, sample_plies=None, stop_at=None
     version = journal_collector(directory / job["game_id"] / "collection.json" for job in jobs)
     if version == LEGACY_COLLECTOR:
         checkpoint.model.requires_grad_(False)
-    owner = _FrozenOwner(checkpoint, execution.batch_size)
+    runtime = session_runtime(plan["device"], plan)
+    rows = runtime["batch_size"]
+    owner = _FrozenOwner(checkpoint, rows)
     for _ in range(2):
         owner.forward([(owner.inputs.pad_features, owner.inputs.pad_mask)])
     settings = dict(collector=version, queue=plan["execution"],
-                    runtime=session_runtime(plan["device"], plan))
+                    runtime=runtime)
     ctx = get_context("spawn")
     slots = min(len(jobs), plan["max_active_games"], execution.workers * execution.games_per_worker)
     workers, active, pending = [], {}, {}
     worker_slots = []
     fill, games = Counter(), []
+    dispatches, latency, completions = Counter(), [], []
     start = monotonic()
     try:
         for first in range(0, slots, execution.games_per_worker):
@@ -110,6 +114,7 @@ def collect_fast(directory, plan, jobs, *, beta, sample_plies=None, stop_at=None
                     pending[conn] = value
                 elif tag == "game":
                     games.append(value)
+                    completions.append(monotonic())
                 elif tag == "done":
                     del active[conn]
                     conn.close()
@@ -118,7 +123,13 @@ def collect_fast(directory, plan, jobs, *, beta, sample_plies=None, stop_at=None
             if pending and (len(pending) >= execution.batch_size or len(pending) == len(active)
                             or monotonic() >= min(pending.values()) + execution.max_wait_ms / 1000):
                 batch = sorted(pending, key=pending.get)[:execution.batch_size]
-                outputs = owner.forward([(active[c].features, active[c].mask) for c in batch])
+                reason = ("threshold" if len(batch) == execution.batch_size else
+                          "all_waiting" if len(batch) == len(active) else "deadline")
+                dispatches[reason] += 1
+                inputs = [(active[c].features, active[c].mask) for c in batch]
+                before = monotonic()
+                outputs = owner.forward(inputs)
+                latency.append((monotonic() - before) * 1000)
                 fill[len(batch)] += 1
                 for i, conn in enumerate(batch):
                     active[conn].output[:] = outputs[i]
@@ -139,8 +150,15 @@ def collect_fast(directory, plan, jobs, *, beta, sample_plies=None, stop_at=None
     if sorted(g["game_id"] for g in games) != sorted(j["game_id"] for j in jobs):
         raise ValueError("collection must return each planned game exactly once")
     moves = sum(g["plies"] for g in games)
-    return dict(checkpoint_id=checkpoint.checkpoint_id, games=sorted(games, key=lambda g: g["game_id"]),
+    requests = sum(k * n for k, n in fill.items())
+    calls = len(latency)
+    return dict(dispatch_rows=execution.batch_size, network_rows=rows, dispatches=dict(dispatches),
+                network_calls=calls, requests=requests, padding_rows=calls * rows - requests,
+                latency_ms=dict(mean=sum(latency) / calls, median=median(latency),
+                                p95=sorted(latency)[(95 * calls - 1) // 100]) if calls else None,
+                tail_seconds=completions[-1] - completions[len(jobs) * 2 // 3 - 1] if len(jobs) > 1 else 0.,
+                checkpoint_id=checkpoint.checkpoint_id, games=sorted(games, key=lambda g: g["game_id"]),
                 workers=worker_slots, inference_owners=1,
                 wall_seconds=elapsed, total_real_moves=moves, games_per_hour=3600 * len(games) / elapsed,
                 moves_per_second=moves / elapsed, forward_fill=dict(fill),
-                actual_requests_per_forward=sum(n * k for k, n in fill.items()) / max(1, sum(fill.values())))
+                actual_requests_per_forward=requests / max(1, calls))

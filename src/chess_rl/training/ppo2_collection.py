@@ -13,10 +13,21 @@ class Schedule:
     workers: int = 12
     slots: int = 4
     active: int = 48
-    rows: int = 16
+    rows: int = 16  # legacy shorthand for both dimensions
+    network_rows: int | None = None
+
+    @property
+    def dispatch_rows(self):
+        return self.rows
+
+    @property
+    def padded_rows(self):
+        return self.rows if self.network_rows is None else self.network_rows
 
     def __post_init__(self):
-        if min(self.workers, self.slots, self.active) < 1 or self.rows not in (16, 32, 48):
+        counts = (self.workers, self.slots, self.active, self.rows, self.padded_rows)
+        if (any(type(n) is not int or n < 1 for n in counts) or self.rows not in (16, 32, 48)
+                or self.padded_rows not in (16, 32, 48, 264) or self.rows > self.padded_rows):
             raise ValueError("invalid scaled collector capacity or row count")
         if self.active > self.workers * self.slots:
             raise ValueError("active games exceed worker slots")
@@ -28,6 +39,8 @@ def collection_plan(checkpoint, sha, device, schedule=None):
         queue = Execution(mode="batched", workers=schedule.workers, games_per_worker=schedule.slots,
                           batch_size=schedule.rows)
         plan.update(execution=queue.to_dict(), max_active_games=schedule.active)
+        if schedule.network_rows is not None:
+            plan.update(dispatch_rows=schedule.dispatch_rows, network_rows=schedule.padded_rows)
     return plan
 
 

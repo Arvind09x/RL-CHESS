@@ -106,7 +106,7 @@ def evaluate_tree(trace, plan, priors, values, *, non_blocking=False):
     return MoveReplay(chosen, (chosen - tensor(plan.old)).exp(), trace.root_visits)
 
 
-def network(model, features, legal_ids, rows, recompute, *, checks=None):
+def network(model, features, legal_ids, rows, recompute, *, checks=None, fills=None):
     """Evaluate the same fixed-size network calls as the collection owner."""
     parameter = next(model.parameters())
     priors, values = [], []
@@ -127,6 +127,8 @@ def network(model, features, legal_ids, rows, recompute, *, checks=None):
             p, w, _ = checkpoint(policy_and_value, *args, use_reentrant=False, preserve_rng_state=False)
         else:
             p, w, _ = policy_and_value(*args, checks=checks)
+        if fills is not None:
+            fills.append(len(ids))
         indices = torch.from_numpy(flat).to(parameter.device, non_blocking=asynchronous)
         priors.append(p.flatten().index_select(0, indices).float().double())
         w = w[:len(ids)].float()

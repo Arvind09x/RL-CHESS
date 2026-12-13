@@ -1,0 +1,405 @@
+{
+  "scope": "Bounded CPU correctness only. Timings include competing tests. No GPU or rollout projections.",
+  "base_revision": "0204582f02f659b0c9f0004f3a5e8f5125beb6aa",
+  "source_sha256": "d388547e4dc01ccdd14c56bbc85bdc94adc725c6e975ecf1c601a2fd6791ff8f",
+  "checkpoint_sha256": "cf7442ee28969d7d93f5ab37a4829400f2c73efb319b6b08a1717d7adfe26dd2",
+  "runtime": {
+    "batch_size": 264,
+    "chess": "1.11.2",
+    "deterministic": true,
+    "deterministic_warn_only": false,
+    "device": "cpu",
+    "dispatch_rows": 16,
+    "float32_matmul_precision": "highest",
+    "interop_threads": 1,
+    "machine": "arm64",
+    "mkldnn_enabled": true,
+    "network_rows": 264,
+    "numpy": "2.5.3",
+    "platform": "macOS-27.2.1-arm64-arm-64bit",
+    "python": "3.12.12",
+    "threads": 1,
+    "torch": "2.8.0"
+  },
+  "trace_batch_sha256": "e98f03e0434fb521b1d3f5f59e72b694e693a09a2118d965c5ff01dc7863993e",
+  "games": [
+    {
+      "ending": "FIFTY_MOVES",
+      "game_id": "game-001",
+      "plies": 4,
+      "seed": 2683853132776397220,
+      "trace_sha256": "9933a642aa7cc5b7eb5b6e6865171495d98b54f29e65fc918eabcaac06f8b0bc",
+      "winner": null
+    },
+    {
+      "ending": "FIFTY_MOVES",
+      "game_id": "game-002",
+      "plies": 5,
+      "seed": 17582297440826020292,
+      "trace_sha256": "da22b9704cb2cd25231bffa61af89ec711d4d4b82d6452b59f04e3bbbb829930",
+      "winner": null
+    }
+  ],
+  "acceptance": {
+    "collection": {
+      "actual_requests_per_forward": 1.5107692307692309,
+      "checkpoint_id": "pilot-step-90000",
+      "dispatch_rows": 16,
+      "dispatches": {
+        "all_waiting": 325
+      },
+      "forward_fill": {
+        "1": 159,
+        "2": 166
+      },
+      "games_per_hour": 20.889618570034575,
+      "inference_owners": 1,
+      "latency_ms": {
+        "mean": 1056.1496520447186,
+        "median": 1004.0402499726042,
+        "p95": 1548.1460830196738
+      },
+      "moves_per_second": 0.026112023212543217,
+      "network_calls": 325,
+      "network_rows": 264,
+      "padding_rows": 85309,
+      "requests": 491,
+      "tail_seconds": 161.46967116603628,
+      "total_real_moves": 9,
+      "wall_seconds": 344.66881125001237
+    },
+    "exact_recovery": true,
+    "identical_journals": true,
+    "limits": {
+      "cache_bytes": 2147483648,
+      "prefetch": 4,
+      "workers": 2
+    },
+    "passed": true,
+    "spec": "7dfbd9dbba722f331f4b7e912a3551aa545f90d3be90389153bbb87234b04952",
+    "steps": [
+      {
+        "max_abs_gradient_difference": 2.384185791015625e-07,
+        "metrics": {
+          "decisions": 2445,
+          "global_gradient_norm": 32.26853926286766,
+          "max_abs_ratio_deviation": 8.881784197001252e-16,
+          "max_ratio": 1.0000000000000009,
+          "min_ratio": 0.9999999999999991,
+          "moves": 9,
+          "outcome_loss": 0.8086017171541849,
+          "ppo_loss": 0.08182667220826259,
+          "ratios_outside": 0,
+          "sum_abs_ratio_deviation": 1.3322676295501878e-13,
+          "terms_changed": 0
+        },
+        "parameter_tensors": 215,
+        "profile": {
+          "adam_seconds": 0.01635358401108533,
+          "backward_seconds": 5.718141916091554,
+          "cache_evictions": 0,
+          "cache_hits": 0,
+          "cache_misses": 9,
+          "cache_peak_bytes": 1294121,
+          "microbatches": [
+            {
+              "fills": [
+                264,
+                79
+              ],
+              "moves": 4
+            },
+            {
+              "fills": [
+                131
+              ],
+              "moves": 4
+            },
+            {
+              "fills": [
+                17
+              ],
+              "moves": 1
+            }
+          ],
+          "network_rows": 264,
+          "outcome_calls": 9,
+          "padding_rows": 565,
+          "preparation_wait_seconds": 0.9736569977831095,
+          "preparation_worker_seconds": 0.12134270987007767,
+          "prepared_bytes": 1294121,
+          "replay_seconds": 4.680982541874982,
+          "search_calls": 4,
+          "search_positions": 491,
+          "vector_seconds": 11.425034124986269
+        },
+        "step": 1
+      },
+      {
+        "max_abs_gradient_difference": 3.2782554626464844e-07,
+        "metrics": {
+          "decisions": 2445,
+          "global_gradient_norm": 23.277775117574716,
+          "max_abs_ratio_deviation": 0.883865706304783,
+          "max_ratio": 1.883865706304783,
+          "min_ratio": 0.7011855449930378,
+          "moves": 9,
+          "outcome_loss": 0.5755355921056535,
+          "ppo_loss": 0.0895147368704527,
+          "ratios_outside": 173,
+          "sum_abs_ratio_deviation": 156.35272802421883,
+          "terms_changed": 70
+        },
+        "parameter_tensors": 215,
+        "profile": {
+          "adam_seconds": 0.009811999974772334,
+          "backward_seconds": 4.487092083087191,
+          "cache_evictions": 0,
+          "cache_hits": 9,
+          "cache_misses": 9,
+          "cache_peak_bytes": 1294121,
+          "microbatches": [
+            {
+              "fills": [
+                138
+              ],
+              "moves": 4
+            },
+            {
+              "fills": [
+                264,
+                82
+              ],
+              "moves": 4
+            },
+            {
+              "fills": [
+                7
+              ],
+              "moves": 1
+            }
+          ],
+          "network_rows": 264,
+          "outcome_calls": 9,
+          "padding_rows": 565,
+          "preparation_wait_seconds": 0.9736569977831095,
+          "preparation_worker_seconds": 0.12134270987007767,
+          "prepared_bytes": 1294121,
+          "replay_seconds": 3.3702244570013136,
+          "search_calls": 4,
+          "search_positions": 491,
+          "vector_seconds": 7.878127541975118
+        },
+        "step": 2
+      }
+    ],
+    "variant": {
+      "cache": "compressed",
+      "reduce_sync": true,
+      "reuse_tables": true,
+      "size": 4
+    }
+  },
+  "repeated_collection": {
+    "actual_requests_per_forward": 1.5107692307692309,
+    "checkpoint_id": "pilot-step-90000",
+    "dispatch_rows": 16,
+    "dispatches": {
+      "all_waiting": 325
+    },
+    "forward_fill": {
+      "1": 159,
+      "2": 166
+    },
+    "games_per_hour": 22.116406508529536,
+    "inference_owners": 1,
+    "latency_ms": {
+      "mean": 996.9481279597117,
+      "median": 921.21425003279,
+      "p95": 1417.21708397381
+    },
+    "moves_per_second": 0.027645508135661922,
+    "network_calls": 325,
+    "network_rows": 264,
+    "padding_rows": 85309,
+    "requests": 491,
+    "tail_seconds": 143.47541708289646,
+    "total_real_moves": 9,
+    "wall_seconds": 325.55017458298244
+  },
+  "launcher": {
+    "options": {
+      "cache_mib": 2048,
+      "dense": false,
+      "device": "cpu",
+      "microbatch": 4,
+      "prefetch": 4,
+      "purpose": "fixture",
+      "recompute": false,
+      "reduce_sync": true,
+      "reuse_tables": true,
+      "schedule": {
+        "active": 48,
+        "network_rows": 264,
+        "rows": 16,
+        "slots": 4,
+        "workers": 12
+      },
+      "trainer": "vectorized",
+      "workers": 2
+    },
+    "preserved_on_reentry": true,
+    "updates": [
+      {
+        "checkpoint_sha256": "f24684972d32dac44d9ce3c38d7ee171953a29a0cabfee5023af34b132084889",
+        "decisions": 1392,
+        "global_gradient_norm": 34.20109344232557,
+        "max_abs_ratio_deviation": 8.881784197001252e-16,
+        "max_ratio": 1.0000000000000009,
+        "min_ratio": 0.9999999999999991,
+        "move_indices": [
+          1,
+          0,
+          3,
+          5,
+          2,
+          4
+        ],
+        "moves": 6,
+        "outcome_loss": 0.771756092707316,
+        "pass_index": 0,
+        "ppo_loss": 0.19416418139978,
+        "ratios_outside": 0,
+        "step": 1,
+        "sum_abs_ratio_deviation": 9.592326932761353e-14,
+        "terms_changed": 0
+      },
+      {
+        "checkpoint_sha256": "d79d0cedc346d66c1184d6adc5a4353aefad4177d2ac7ce219d4ba4ad182de88",
+        "decisions": 1392,
+        "global_gradient_norm": 24.33545658186659,
+        "max_abs_ratio_deviation": 0.8727696594567049,
+        "max_ratio": 1.872769659456705,
+        "min_ratio": 0.728170338653679,
+        "move_indices": [
+          5,
+          1,
+          0,
+          3,
+          4,
+          2
+        ],
+        "moves": 6,
+        "outcome_loss": 0.5427478849887848,
+        "pass_index": 1,
+        "ppo_loss": 0.19296239547503755,
+        "ratios_outside": 75,
+        "step": 2,
+        "sum_abs_ratio_deviation": 69.71380498488146,
+        "terms_changed": 29
+      }
+    ]
+  },
+  "sampled_fixture": {
+    "moves": 4,
+    "window": "First four shuffled endgame moves",
+    "timing_pairs_seconds": [
+      16.14479637495242,
+      25.362151125096716,
+      20.873835624894127
+    ],
+    "reopened_unchanged": true,
+    "verification": [
+      {
+        "max_abs_gradient_difference": 2.384185791015625e-07,
+        "metrics": {
+          "decisions": 1197,
+          "global_gradient_norm": 28.195438125962852,
+          "max_abs_ratio_deviation": 8.881784197001252e-16,
+          "max_ratio": 1.0000000000000009,
+          "min_ratio": 0.9999999999999991,
+          "moves": 4,
+          "outcome_loss": 0.7176473736763,
+          "ppo_loss": 0.04317370725766517,
+          "ratios_outside": 0,
+          "sum_abs_ratio_deviation": 6.583622536027178e-14,
+          "terms_changed": 0
+        },
+        "parameter_tensors": 215,
+        "profile": {
+          "adam_seconds": 0.04208187491167337,
+          "backward_seconds": 5.093405375024304,
+          "cache_evictions": 0,
+          "cache_hits": 0,
+          "cache_misses": 4,
+          "cache_peak_bytes": 745122,
+          "microbatches": [
+            {
+              "fills": [
+                264,
+                79
+              ],
+              "moves": 4
+            }
+          ],
+          "network_rows": 264,
+          "outcome_calls": 4,
+          "padding_rows": 185,
+          "preparation_wait_seconds": 0.9735674579860643,
+          "preparation_worker_seconds": 0.08745912392623723,
+          "prepared_bytes": 745122,
+          "replay_seconds": 5.482922166935168,
+          "search_calls": 2,
+          "search_positions": 343,
+          "vector_seconds": 11.650986250024289
+        },
+        "step": 1
+      },
+      {
+        "max_abs_gradient_difference": 8.493661880493164e-07,
+        "metrics": {
+          "decisions": 1197,
+          "global_gradient_norm": 19.211649919535265,
+          "max_abs_ratio_deviation": 0.6849087877662399,
+          "max_ratio": 1.6849087877662399,
+          "min_ratio": 0.6703667610000871,
+          "moves": 4,
+          "outcome_loss": 0.5035599395632744,
+          "ppo_loss": 0.055926594098813065,
+          "ratios_outside": 102,
+          "sum_abs_ratio_deviation": 82.37778486273105,
+          "terms_changed": 40
+        },
+        "parameter_tensors": 215,
+        "profile": {
+          "adam_seconds": 0.01804745802655816,
+          "backward_seconds": 6.720229666912928,
+          "cache_evictions": 0,
+          "cache_hits": 4,
+          "cache_misses": 4,
+          "cache_peak_bytes": 745122,
+          "microbatches": [
+            {
+              "fills": [
+                264,
+                79
+              ],
+              "moves": 4
+            }
+          ],
+          "network_rows": 264,
+          "outcome_calls": 4,
+          "padding_rows": 185,
+          "preparation_wait_seconds": 0.9735674579860643,
+          "preparation_worker_seconds": 0.08745912392623723,
+          "prepared_bytes": 745122,
+          "replay_seconds": 3.099747375003062,
+          "search_calls": 2,
+          "search_positions": 343,
+          "vector_seconds": 9.853655208018608
+        },
+        "step": 2
+      }
+    ]
+  }
+}

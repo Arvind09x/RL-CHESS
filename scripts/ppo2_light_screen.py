@@ -106,12 +106,17 @@ def schedule(repeats, run, *, focus=False):
 
 
 def screen(root, output, manifest, games, spec, *, limits, repeats, moves, report_only=False, replay_source=None):
-    sample, batches = sample_games(games, spec["real"], moves)
+    target = spec["collector"] == "scaled264"
+    sample, batches = sample_games(games, spec["real"], moves, rows=264 if target else 16)
     device = spec["runtime"]["device"]
     config = dict(input_sha256=digest(manifest), sample=sample, limits=limits, repeats=repeats, device=device,
                   runtime=spec["runtime"], source=spec["source"], checkpoint=spec["plan"]["checkpoint"],
                   revision=manifest["revision"], collector=spec["collector"])
     focus = replay_source is not None
+    if target:
+        if focus or repeats != 3:
+            raise ValueError("264 rows require the single candidate and three clean pairs")
+        config.update(variant=asdict(FOCUS[-1]), network_rows=264, dispatch_rows=16)
     if focus:
         config.update(replay_source=replay_source, baseline=FOCUS[0].label,
                       replay_revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip())
@@ -133,14 +138,15 @@ def screen(root, output, manifest, games, spec, *, limits, repeats, moves, repor
         def run(stage, variant):
             key = f"{stage}-{variant.label}"
             path = output / (key + ".json")
-            fields = asdict(variant) if focus else dict(size=variant.size, cache=variant.cache)
+            fields = asdict(variant) if focus or target else dict(size=variant.size, cache=variant.cache)
             tag = dict(config=digest(config), stage=stage, variant=fields, label=variant.label)
             if path.exists() or report_only:
                 row = read(path)
                 if any(row[k] != v for k, v in tag.items()):
                     raise ValueError(f"trial identity mismatch in {path}")
             else:
-                checked = records.get("screen-" + variant.label, {}).get("verification")
+                first = "pair-001-" if target else "screen-"
+                checked = records.get(first + variant.label, {}).get("verification")
                 warm = int(checked is None)
                 print(f"{key}: {len(batches[0])} moves, 2 timed updates, {warm} warmup "
                       f"({2 * warm} verification passes), {2 * int(warm and not oracle)} serial updates", flush=True)
@@ -151,7 +157,14 @@ def screen(root, output, manifest, games, spec, *, limits, repeats, moves, repor
             return row
 
         try:
-            best = schedule(config["repeats"], run, focus=focus)
+            if target:
+                best = FOCUS[-1].label
+                for i in range(1, 4):
+                    row = run(f"pair-{i:03d}", FOCUS[-1])
+                    if not row["ok"]:
+                        raise ValueError(f"benchmark stopped at pair {i}: {row['detail']}")
+            else:
+                best = schedule(config["repeats"], run, focus=focus)
         finally:
             if focus:
                 verify_files(root, manifest, replay_source=replay_source)

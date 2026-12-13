@@ -51,10 +51,17 @@ def specification(device, real, collector):
     if _sha256(P) != P_SHA:
         raise ValueError(f"P checkpoint SHA-256 mismatch: {P}")
     schedule = Schedule() if collector == "scaled" else None
+    jobs = game_jobs(0, fixture=not real)
+    if collector == "scaled264":
+        schedule = Schedule(network_rows=264)
+        if not real:
+            # Four and five plies to the fifty-move boundary, with deep and terminal searches.
+            for job, clock in zip(jobs, (96, 95), strict=True):
+                job["initial_fen"] = job["initial_fen"].replace("97 15", f"{clock} 15")
     plan = collection_plan(P, P_SHA, device, schedule)
     return dict(schema="ppo2-light-v1", collector=collector, real=real, plan=plan,
                 source=source_identity()["sha256"], runtime=session_runtime(device, plan),
-                jobs=game_jobs(0, fixture=not real), settings=asdict(Options().settings),
+                jobs=jobs, settings=asdict(Options(schedule=schedule).settings),
                 beta=.20, **move_temperature_settings(30), checkpoint_id=load_inference(P).checkpoint_id)
 
 
@@ -87,8 +94,9 @@ def audit(root, spec):
         except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
             raise ValueError(f"{folder}: incomplete or corrupt game: {exc}") from exc
         plies = len(game.traces)
-        if game.collection_batch_size != 16 or len(list(folder.glob("move-*.json"))) != plies:
-            raise ValueError(f"{name}: expected 16 rows and {plies} ordered moves")
+        rows = spec["settings"]["leaf_batch_size"]
+        if game.collection_batch_size != rows or len(list(folder.glob("move-*.json"))) != plies:
+            raise ValueError(f"{name}: expected {rows} rows and {plies} ordered moves")
         start = chess.Board(job["initial_fen"]).ply()
         for i, trace in enumerate(game.traces):
             rng = np.random.default_rng(trace.seed)
@@ -181,5 +189,15 @@ def collect(root, spec, *, resume=False, reuse=False, stop_at=None):
                         elapsed_seconds=elapsed, resumed=resume, collection_seconds=None if resume else elapsed,
                         mean_rows=report["actual_requests_per_forward"], moves_per_second=None if resume else
                         report["total_real_moves"] / elapsed, collector=spec["collector"])
+        if spec["collector"] == "scaled264":
+            if not resume:
+                positions = sum(1 + sum(t.expanded_leaf and t.terminal_reason is None for t in trace.traversals)
+                                for game in games.values() for trace in game.traces)
+                if (report["requests"] != positions or report["network_rows"] != 264
+                        or report["dispatch_rows"] != 16 or max(report["forward_fill"]) > 16):
+                    raise ValueError("collection requests disagree with recorded expansions or shape")
+            manifest["inference"] = {k: v for k, v in report.items() if k not in ("games", "workers")}
+            manifest["inference"]["forward_fill"] = {str(k): v for k, v in report["forward_fill"].items()}
+            manifest["games_per_hour"] = None if resume else 3600 * len(records) / elapsed
         _write(root / "manifest.json", manifest)
         return manifest

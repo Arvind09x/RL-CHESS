@@ -186,3 +186,100 @@ def report(root, output, manifest, config, records, best, price):
     (output / "summary.md").write_text("\n".join(lines))
     print(output / "summary.md", result)
     return valid
+
+
+def report_264(output, manifest, config, records, gate):
+    """Three clean two-update trials. Phase timings come only from verified warmup."""
+    rows = list(records.values())
+    if len(rows) != 3 or not all(r["ok"] for r in rows) or not gate["passed"]:
+        raise ValueError("three passing trials and short acceptance required")
+    seconds = [r["seconds"] for r in rows]
+    typical = median(seconds)
+    rating = next((label for cutoff, label in ((20, "Excellent"), (25, "Target range"), (30, "Very good"),
+                                               (40, "Acceptable")) if typical <= cutoff),
+                  "Investigate remaining bottlenecks")
+    checked = rows[0]["verification"]
+    phases = {key: sum(s["profile"][key] for s in checked)
+              for key in ("replay_seconds", "backward_seconds", "adam_seconds")}
+    timings = [p["timing"] for r in rows for p in r["passes"]]
+    groups = [g for t in timings for g in t["microbatches"]]
+    calls = sum(t["search_calls"] for t in timings)
+    cache = {key: median(r["passes"][-1]["timing"][key] for r in rows)
+             for key in ("cache_hits", "cache_misses", "cache_evictions", "cache_peak_bytes",
+                         "preparation_wait_seconds", "preparation_worker_seconds")}
+    usage = [v for r in rows for v in r["gpu_utilization"] or []]
+    peaks = {k: max((r[k] for r in rows if r[k] is not None), default=None)
+             for k in ("allocated", "reserved", "tree_rss", "process_peak_rss")}
+    stats = dict(median=typical, minimum=min(seconds), maximum=max(seconds), assessment=rating,
+                 cold=median(r["passes"][0]["seconds"] for r in rows),
+                 warm=median(r["passes"][1]["seconds"] for r in rows),
+                 instrumented=phases, cache=cache, peaks_bytes=peaks, gpu_percent=median(usage) if usage else None,
+                 calls_per_microbatch=calls / len(groups), max_calls=max(len(g["fills"]) for g in groups),
+                 total_search_calls=calls, total_padding=sum(t["padding_rows"] for t in timings),
+                 total_outcome_calls=sum(t["outcome_calls"] for t in timings))
+    info = manifest["inference"]
+    latency = info["latency_ms"]
+    elapsed, moves = manifest["collection_seconds"], manifest["moves"]
+    collection = {k: manifest[k] for k in ("collection_seconds", "moves", "games_per_hour", "moves_per_second",
+                                            "inference", "resumed", "elapsed_seconds")}
+    price, projections = 2.82, {}
+    lines = ["# PPO-2 · 264 rows", "", f"**{rating}** for the sampled updates. Full acceptance pending.",
+             "", "## Collection", ""]
+    if elapsed is not None:
+        lines.append(f"48 games, {moves:,} moves in {elapsed:.3f} s. {manifest['games_per_hour']:.2f} games/h, "
+                     f"{manifest['moves_per_second']:.2f} moves/s.")
+    else:
+        lines.append(f"48 games, {moves:,} moves. Resumed collection. Statistics cover the last invocation only.")
+    lines += [f"12 workers × 4 slots. Dispatch at 16, mean {manifest['mean_rows']:.2f} requests per 264-row call. "
+              f"{info['network_calls']:,} calls, {info['requests']:,} requests, {info['padding_rows']:,} padding rows. "
+              f"Tail from game 32 to 48 took {info['tail_seconds']:.3f} s.",
+              "Dispatch counts by reason " + ", ".join(f"{k} {v}" for k, v in info["dispatches"].items()) + "."]
+    if latency:
+        lines.append(f"Owner latency in ms including transfers and validation averaged {latency['mean']:.3f}, "
+                     f"median {latency['median']:.3f}, p95 {latency['p95']:.3f}.")
+    def gib(key):
+        return "unavailable" if peaks[key] is None else f"{peaks[key] / 2**30:.2f} GiB"
+
+    utilization = f"{stats['gpu_percent']:g}%" if usage else "unavailable"
+    lines += ["", "## Compressed replay · four moves per group", "",
+              f"Three pairs of 128-move updates took {', '.join(f'{v:.3f}' for v in seconds)} s. "
+              f"Median **{typical:.3f} s**, range {min(seconds):.3f}–{max(seconds):.3f} s. "
+              f"Median cold update {stats['cold']:.3f} s, warm {stats['warm']:.3f} s.",
+              f"Verified warmup only, including instrumentation and checks. Forward and replay "
+              f"{phases['replay_seconds']:.3f} s, backward {phases['backward_seconds']:.3f} s, "
+              f"Adam {phases['adam_seconds']:.3f} s.",
+              f"Clean pairs averaged {stats['calls_per_microbatch']:.3f} search calls per group, "
+              f"maximum {stats['max_calls']}. Across all three, {calls} calls, {stats['total_padding']:,} "
+              f"padding rows and {stats['total_outcome_calls']} separate outcome forwards.",
+              f"Median pair preparation wait {cache['preparation_wait_seconds']:.3f} s. "
+              f"Cache peak {cache['cache_peak_bytes']/2**20:.2f} MiB, {cache['cache_hits']} hits, "
+              f"{cache['cache_misses']} misses, {cache['cache_evictions']} evictions.",
+              f"Median sampled GPU use {utilization}. Peak VRAM allocated {gib('allocated')}, reserved {gib('reserved')}. "
+              f"Peak owner RSS {gib('process_peak_rss')}, sampled process tree RSS {gib('tree_rss')}.",
+              "", "## Numerical checks", "",
+              "Short deterministic collection and exact optimizer recovery passed. Both sampled steps passed "
+              "serial checks of root visits, ordered conditionals, PPO and outcome losses, clipping, gradients, "
+              "updated parameters, Adam moments and steps.",
+              f"Frozen error {checked[0]['metrics']['max_abs_ratio_deviation']:.3g} (limit 1e-6). "
+              f"Maximum gradient difference {max(s['max_abs_gradient_difference'] for s in checked):.3g} "
+              f"over {checked[0]['parameter_tensors']} tensors per step. Tensor atol 1e-6, rtol 1e-5.",
+              "", "## Runtime and cost at $2.82/h", ""]
+    if elapsed is not None:
+        training = moves / 128 * typical
+        total = elapsed + training
+        projections = dict(training_seconds=training, rollout_seconds=total, rollout_hours=total / 3600,
+                           rollout_cost=total / 3600 * price, ten_hours=total / 360, ten_cost=total / 360 * price,
+                           within_four_hours=total <= 1440)
+        lines += [f"48 games with {training:.1f} s of scaled training plus collection take "
+                  f"{total:.1f} s ({total/3600:.3f} h), ${projections['rollout_cost']:.2f}.",
+                  f"480 games take **{total/360:.3f} h**, ${projections['ten_cost']:.2f}. "
+                  + ("Within" if total <= 1440 else "Above") + " the four-hour budget before overhead."]
+    else:
+        lines.append("No continuous collection time. Projection withheld.")
+    lines += ["", "Linear scaling repeats worker startup and assumes similar game lengths and cache hit rates. "
+              "It excludes setup, journal audits, verification, checkpoint publication, recovery and evaluation. "
+              "Worker time overlaps training. Sampling can miss peaks and tree RSS can count shared memory twice.", ""]
+    _write(output / "results.json", dict(config=config, collection=collection, stats=stats, trials=records,
+           short_acceptance=gate, hourly_rate=price, projections=projections), replace=True)
+    (output / "summary.md").write_text("\n".join(lines))
+    print(output / "summary.md")

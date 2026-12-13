@@ -16,7 +16,11 @@ def main():
     p.add_argument("--collection-workers", type=int)
     p.add_argument("--slots", type=int)
     p.add_argument("--active-games", type=int)
-    p.add_argument("--rows", type=int, choices=(16, 32, 48))
+    p.add_argument("--rows", "--dispatch-rows", type=int, choices=(16, 32, 48))
+    p.add_argument("--network-rows", type=int, choices=(16, 32, 48, 264),
+                   help="fixed rows for both inference and replay, defaults to dispatch size")
+    p.add_argument("--reduce-sync", action="store_true")
+    p.add_argument("--reuse-tables", action="store_true")
     p.add_argument("--microbatch", type=int, default=1)
     p.add_argument("--prepare-workers", type=int, default=2)
     p.add_argument("--prefetch", type=int, default=4)
@@ -31,14 +35,16 @@ def main():
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     from chess_rl.runtime import configure
     from chess_rl.training.ppo2_run import Options, Schedule, run
-    options = dict(workers=args.collection_workers, slots=args.slots, active=args.active_games, rows=args.rows)
+    options = dict(workers=args.collection_workers, slots=args.slots, active=args.active_games,
+                   rows=args.rows, network_rows=args.network_rows)
     overrides = {k: v for k, v in options.items() if v is not None}
     if args.collector == "current" and overrides:
         p.error("collection overrides require --collector scaled")
     schedule = Schedule(**overrides) if args.collector == "scaled" else None
     opts = Options(device=args.device, purpose=args.purpose, schedule=schedule, trainer=args.trainer,
                    microbatch=args.microbatch, workers=args.prepare_workers, prefetch=args.prefetch,
-                   cache_mib=args.cache_mib, dense=args.cache == "dense", recompute=args.recompute)
+                   cache_mib=args.cache_mib, dense=args.cache == "dense", recompute=args.recompute,
+                   reduce_sync=args.reduce_sync, reuse_tables=args.reuse_tables)
     configure(args.device)
     print(run(args.directory, args.checkpoint, opts, args.rollouts, fork_from=args.fork_from, through=args.through))
 

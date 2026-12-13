@@ -56,7 +56,7 @@ def paired(checkpoint, games, device, microbatch, batch_size=128, workers=0, den
         if reduce_sync and not torch.stack(checks).all():
             raise ValueError("invalid policy or WDL during acceptance")
 
-    with Preparation(workers=workers, prefetch=4, cache_bytes=256 << 20, dense=dense) as cpu:
+    with Preparation(workers=workers, prefetch=4, cache_bytes=(2048 if rows == 264 else 256) << 20, dense=dense) as cpu:
         from chess_rl.training.vector_ppo import replay_group
         for group in batched(cpu.ordered(samples), microbatch):
             for sample, replay, _ in checked_group(group):
@@ -91,6 +91,10 @@ def paired(checkpoint, games, device, microbatch, batch_size=128, workers=0, den
                 for field in ("decisions", "moves", "terms_changed", "ratios_outside"):
                     if actual[field] != expected[field]:
                         raise ValueError(f"mismatch in {field}")
+                if (len(other.state) != len(grads)
+                        or any(v["step"].item() != len(steps) for v in other.state.values())):
+                    raise ValueError("Adam state or step mismatch")
+                steps[-1].update(metrics=actual)
                 torch.testing.assert_close(candidate.state_dict(), reference.state_dict(), **TOLERANCE)
                 torch.testing.assert_close(other.state_dict(), adam.state_dict(), **TOLERANCE)
                 for group in batched(cpu.ordered(batch), microbatch):

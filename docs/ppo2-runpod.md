@@ -1,5 +1,10 @@
 # PPO-2 on one GPU
 
+For the 264-row candidate, use the [single-session RunPod guide](ppo2-264.md).
+It covers fresh 16-request dispatch with 264-row inference, matching replay,
+short acceptance, three clean sample timings and separate full validation.
+The 16-row runs below use different journals and their original source pins.
+
 PPO-1, Slurm, supervised training and evaluation remain independent. The original
 CLI still defaults to reference replay. Its prepared-root mode is experimental and
 excluded here.

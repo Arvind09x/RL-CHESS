@@ -38,6 +38,8 @@ class Options:
     cache_mib: int = 2048
     dense: bool = False
     recompute: bool = False
+    reduce_sync: bool = False
+    reuse_tables: bool = False
 
     def __post_init__(self):
         if self.purpose not in ("production", "benchmark", "fixture") or self.trainer not in ("prepared", "vectorized"):
@@ -46,10 +48,18 @@ class Options:
             raise ValueError("invalid replay limits")
         if self.trainer == "prepared" and (self.microbatch != 1 or self.dense):
             raise ValueError("microbatching and dense cache require vectorized replay")
+        if (self.reduce_sync or self.reuse_tables) and (self.trainer != "vectorized" or self.recompute):
+            raise ValueError("reduced sync and table reuse require retained vectorized replay")
+
+    @property
+    def execution_identity(self):
+        if self.reduce_sync or self.reuse_tables or (self.schedule and self.schedule.network_rows is not None):
+            return asdict(self)
+        return None
 
     @property
     def settings(self):
-        return TrainSettings(batch_size=128, leaf_batch_size=self.schedule.rows if self.schedule else 16)
+        return TrainSettings(batch_size=128, leaf_batch_size=self.schedule.padded_rows if self.schedule else 16)
 
 
 def identity(opts, path, sha):
@@ -58,6 +68,8 @@ def identity(opts, path, sha):
                games_per_rollout=2 if opts.purpose == "fixture" else 48, device=opts.device,
                initial_sha256=sha, retain_activations=not opts.recompute, execution=plan["execution"],
                **move_temperature_settings(30))
+    if opts.execution_identity:
+        run["ppo2_execution"] = opts.execution_identity
     root = Path(__file__).resolve().parents[3]
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
     return dict(schema="ppo2-v1", revision=revision, source=source_identity()["sha256"],
@@ -83,6 +95,7 @@ def boundary(folder, source_sha, previous_steps, opts, *, audit=False):
     if (done["checkpoint"] != expected or _sha256(path) != done["sha256"]
             or source_sha != done["collection_sha256"] or config["source_sha256"] != source_sha
             or config["settings"] != asdict(opts.settings) or config["passes"] != 2
+            or config.get("ppo2_execution") != opts.execution_identity
             or config.get("prior_optimizer_steps", 0) != previous_steps
             or done["optimizer_step"] != previous_steps + steps
             or done["trace_sha256"] != config["trace_batch_sha256"]):
@@ -188,7 +201,8 @@ def _advance(root, path, sha, opts, rollouts):
             if _read(saved)["games"] != report["games"]:
                 raise ValueError("collection report mismatch")
         else:
-            _write(saved, report)
+            # JSON checksums must sort the same before and after decoding 1..16.
+            _write(saved, report | {"forward_fill": {str(k): v for k, v in report["forward_fill"].items()}})
         collected = perf_counter()
         games = open_games(folder, report, sha)
         previous = None
@@ -204,9 +218,11 @@ def _advance(root, path, sha, opts, rollouts):
                 or any(not p.with_suffix(".pt").is_file() for p in training.glob("update-*.json"))):
             raise ValueError("noncontiguous optimizer checkpoints")
         with update_owner(opts.trainer, opts.microbatch, workers=opts.workers, prefetch=opts.prefetch,
-                          cache_bytes=opts.cache_mib << 20, dense=opts.dense) as update:
+                          cache_bytes=opts.cache_mib << 20, dense=opts.dense,
+                          reduce_sync=opts.reduce_sync, reuse_tables=opts.reuse_tables) as update:
             model, path = train_batch(training, games, frozen, sha, opts.settings, previous_update=previous,
-                                      retain=not opts.recompute, replay_mode=opts.trainer, update=update)
+                                      retain=not opts.recompute, replay_mode=opts.trainer, update=update,
+                                      execution_identity=opts.execution_identity)
         steps += 2 * ceil(report["total_real_moves"] / 128)
         new_sha = _sha256(path)
         finished = perf_counter()

@@ -8,8 +8,10 @@ import torch
 from .search_ppo import update_minibatch
 
 
-def update_owner(trainer, microbatch, **limits):
+def update_owner(trainer, microbatch, *, reduce_sync=False, reuse_tables=False, **limits):
     if trainer == "prepared":
+        if reduce_sync or reuse_tables:
+            raise ValueError("reduced sync and table reuse require vectorized replay")
         return nullcontext(log_norm(update_minibatch))
     if trainer != "vectorized":
         raise ValueError("unknown trainer")
@@ -19,7 +21,8 @@ def update_owner(trainer, microbatch, **limits):
     @contextmanager
     def owner():
         with Preparation(**limits) as preparation:
-            yield log_norm(partial(vector_update, preparation=preparation, microbatch=microbatch))
+            yield log_norm(partial(vector_update, preparation=preparation, microbatch=microbatch,
+                                   reduce_sync=reduce_sync, reuse_tables=reuse_tables))
     return owner()
 
 

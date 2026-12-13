@@ -66,7 +66,13 @@ def session_runtime(device, execution=None):
     from chess_rl.selfplay import runtime
     result = runtime(device)
     if execution is not None:
-        result["batch_size"] = Execution.from_dict(execution["execution"]).batch_size
+        dispatch = Execution.from_dict(execution["execution"]).batch_size
+        result["batch_size"] = dispatch
+        if "network_rows" in execution or "dispatch_rows" in execution:
+            rows = execution.get("network_rows")
+            if (type(rows) is not int or rows < dispatch or execution.get("dispatch_rows") != dispatch):
+                raise ValueError("invalid dispatch threshold or network shape")
+            result.update(batch_size=rows, dispatch_rows=dispatch, network_rows=rows)
     return result
 
 

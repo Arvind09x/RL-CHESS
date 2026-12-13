@@ -42,7 +42,7 @@ def check_replay(sample, replay, frozen):
     return snapshot([replay.log_probs, replay.ratios])
 
 
-def verify(batches, device, limits, variant=None, reference=None, *, checkpoint=P):
+def verify(batches, device, limits, variant=None, reference=None, *, checkpoint=P, capture=None):
     """Build one CPU-resident serial oracle per session. The candidate run also warms the kernels."""
     serial = variant is None
     if not serial and variant != BASE:
@@ -57,7 +57,7 @@ def verify(batches, device, limits, variant=None, reference=None, *, checkpoint=
     cache, steps = {}, []
     with owner as update:
         for epoch, batch in enumerate(batches):
-            opts = options(epoch)
+            opts = options(epoch, batch[0].collection_batch_size)
             profile = opts["timing"]
             decisions, grads = [], {}
             if variant == BASE:
@@ -91,11 +91,12 @@ def verify(batches, device, limits, variant=None, reference=None, *, checkpoint=
                 same = not epoch or all(torch.equal(v.cpu(), reference[0]["parameters"][k])
                                         for k, v in model.state_dict().items())
                 ordered = expected["ordered"] if same else [
-                    check_replay(s, replay_move(s.trace, model, leaf_batch_size=16, pad_leaf_batches=True,
+                    check_replay(s, replay_move(s.trace, model, leaf_batch_size=s.collection_batch_size, pad_leaf_batches=True,
                                                 activation_checkpointing=False), False) for s in batch]
             with optimizer.register_step_pre_hook(before), optimizer.register_step_post_hook(after):
                 metrics = update(model, optimizer, batch, observe=observe, **opts)
-            if len(decisions) != len(batch) or any(v["step"].item() != epoch + 1 for v in optimizer.state.values()):
+            if (len(decisions) != len(batch) or len(optimizer.state) != len(grads)
+                    or any(v["step"].item() != epoch + 1 for v in optimizer.state.values())):
                 raise ValueError("wrong decision sequence length or Adam step")
             params, adam = snapshot(model.state_dict()), snapshot(optimizer.state_dict())
             if serial:
@@ -106,5 +107,7 @@ def verify(batches, device, limits, variant=None, reference=None, *, checkpoint=
                 evidence = compare_gradients(expected["gradients"], grads)
                 torch.testing.assert_close(params, expected["parameters"], **TOLERANCE)
                 torch.testing.assert_close(adam, expected["adam"], **TOLERANCE)
+                if capture is not None:
+                    capture.append((params, adam))
                 steps.append(dict(step=epoch + 1, metrics=metrics, profile=profile, **evidence))
     return steps

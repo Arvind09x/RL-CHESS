@@ -1,6 +1,7 @@
 """Bounded CPU preparation and a single differentiable, fixed-row replay owner."""
 from collections import OrderedDict, deque
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
 from dataclasses import fields
 from itertools import batched
 from math import isfinite
@@ -11,6 +12,7 @@ from time import perf_counter
 import numpy as np
 import torch
 
+from chess_rl.model.relative import replay_tables
 from chess_rl.runtime import configure
 from chess_rl.search.vector_ppo import evaluate_tree, network, prepare_vector
 from .losses import soft_wdl_cross_entropy
@@ -99,29 +101,44 @@ class Preparation:
             yield sample, plan
 
 
-def replay_group(model, group, rows, recompute):
+def replay_group(model, group, rows, recompute, *, checks=None, reuse_tables=False):
+    if recompute and (reuse_tables or checks is not None):
+        raise ValueError("focused replay requires retained activations")
+    outputs = _replay_group(model, group, rows, recompute, checks)
+    if not reuse_tables:
+        return outputs
+    with replay_tables(model):
+        # Close the scope before yielding to observers, even if they stop early.
+        return iter(list(outputs))
+
+
+def _replay_group(model, group, rows, recompute, checks):
     """Network calls may span move boundaries. Only the last call needs suffix padding."""
     if any((sample.collection_batch_size or 1) != rows for sample, _ in group):
         raise ValueError("replay must use the recorded network shape")
     features = np.concatenate([plan.decode() for _, plan in group])
     legal = tuple(ids for _, plan in group for ids in plan.legal_ids)
-    p, v = network(model, features, legal, rows, recompute)
+    p, v = network(model, features, legal, rows, recompute, checks=checks)
+    asynchronous = checks is not None
     node = edge = 0
     for sample, plan in group:
         n, k = len(plan.legal_ids), sum(map(len, plan.legal_ids))
-        replay = evaluate_tree(sample.trace, plan, p[edge:edge+k], v[node:node+n])
+        replay = evaluate_tree(sample.trace, plan, p[edge:edge+k], v[node:node+n],
+                               non_blocking=asynchronous)
         # Match the independent one-row outcome forward and its gradient.
-        _, logits = model(torch.from_numpy(features[node:node+1]).to(next(model.parameters())))
+        x = torch.from_numpy(features[node:node+1]).to(next(model.parameters()), non_blocking=asynchronous)
+        _, logits = model(x)
         target = torch.zeros_like(logits)
         target[0, sample.outcome_class] = 1
-        yield sample, replay, soft_wdl_cross_entropy(logits, target)
+        yield sample, replay, soft_wdl_cross_entropy(logits, target, checks=checks)
         node += n
         edge += k
 
 
 def vector_update(model, optimizer, samples, *, preparation, microbatch, leaf_batch_size,
                   clip_epsilon, value_weight, check_behavior, activation_checkpointing,
-                  timing, verify_moves=None, observe=None, profile_clock=None):
+                  timing, verify_moves=None, observe=None, profile_clock=None,
+                  reduce_sync=False, reuse_tables=False, profile_ranges=False):
     if not samples or microbatch < 1 or verify_moves is not None:
         raise ValueError("invalid vectorized update")
     model.eval()
@@ -130,38 +147,58 @@ def vector_update(model, optimizer, samples, *, preparation, microbatch, leaf_ba
     error = actor_sum = outcome_sum = 0.
     total, minimum, maximum = 0., float('inf'), 0.
     rows = leaf_batch_size
+    scope = torch.profiler.record_function if profile_ranges else nullcontext
     start = perf_counter()
     try:
         for group in batched(preparation.ordered(samples), microbatch):
             if profile_clock:
                 started = profile_clock()
-            losses = []
-            for sample, replay, outcome in replay_group(model, group, rows, activation_checkpointing):
-                if observe:
-                    observe(sample, replay)
-                actor = replay.ppo_loss(sample.advantage, clip_epsilon=clip_epsilon)
-                losses.append((actor + value_weight * outcome) / len(samples))
-                r = replay.ratios.detach()
-                low, high = r < 1 - clip_epsilon, r > 1 + clip_epsilon
-                clipped = low if sample.advantage < 0 else high if sample.advantage > 0 else low & high
-                deviation = (r - 1).abs()
-                a, o, e, count, terms, change, lo, hi = torch.stack((
-                    actor.detach(), outcome.detach(), deviation.max(), (low | high).sum(),
-                    clipped.sum(), deviation.sum(), r.min(), r.max())).tolist()
-                total += change
-                minimum, maximum = min(minimum, lo), max(maximum, hi)
-                if not all(map(isfinite, (a, o, e))) or (check_behavior and e > RATIO_ATOL):
-                    raise ValueError(f"PPO parity or finite loss failure at move seed {sample.trace.seed}, error {e}")
-                actor_sum += a
-                outcome_sum += o
-                decisions += len(r)
-                outside += int(count)
-                changed += int(terms)
-                error = max(error, e)
+            losses, diagnostics = [], []
+            checks = [] if reduce_sync else None
+            with scope("ppo2.forward"):
+                outputs = replay_group(model, group, rows, activation_checkpointing,
+                                       checks=checks, reuse_tables=reuse_tables)
+                for sample, replay, outcome in outputs:
+                    if observe:
+                        observe(sample, replay)
+                    actor = replay.ppo_loss(sample.advantage, clip_epsilon=clip_epsilon)
+                    losses.append((actor + value_weight * outcome) / len(samples))
+                    r = replay.ratios.detach()
+                    low, high = r < 1 - clip_epsilon, r > 1 + clip_epsilon
+                    clipped = low if sample.advantage < 0 else high if sample.advantage > 0 else low & high
+                    deviation = (r - 1).abs()
+                    row = torch.stack((actor.detach(), outcome.detach(), deviation.max(), (low | high).sum(),
+                                       clipped.sum(), deviation.sum(), r.min(), r.max()))
+                    decisions += len(r)
+                    if reduce_sync:
+                        checks.append(torch.isfinite(losses[-1].detach()))
+                        diagnostics.append(row)
+                    else:
+                        diagnostics.append(row.tolist())
+                if reduce_sync:
+                    # One host read per group, including every raw-logit/support
+                    # check. Keep summation on the host in original move order.
+                    packed = torch.cat((torch.stack(diagnostics).flatten(), torch.stack(checks).all().view(1)))
+                    host = packed.cpu()
+                    if not host[-1]:
+                        raise ValueError(f"invalid policy, WDL or loss in group at seed {group[0][0].trace.seed}")
+                    diagnostics = host[:-1].view(len(group), -1).tolist()
+                for (sample, _), row in zip(group, diagnostics, strict=True):
+                    a, o, e, count, terms, change, lo, hi = row
+                    total += change
+                    minimum, maximum = min(minimum, lo), max(maximum, hi)
+                    if not all(map(isfinite, (a, o, e))) or (check_behavior and e > RATIO_ATOL):
+                        raise ValueError(f"PPO parity or finite loss failure at move seed {sample.trace.seed}, error {e}")
+                    actor_sum += a
+                    outcome_sum += o
+                    outside += int(count)
+                    changed += int(terms)
+                    error = max(error, e)
             if profile_clock:
                 backward = profile_clock()
                 timing["replay_seconds"] = timing.get("replay_seconds", 0.) + backward - started
-            torch.autograd.backward(losses)
+            with scope("ppo2.backward"):
+                torch.autograd.backward(losses)
             if profile_clock:
                 timing["backward_seconds"] = timing.get("backward_seconds", 0.) + profile_clock() - backward
         grads = [p.grad for p in model.parameters()]

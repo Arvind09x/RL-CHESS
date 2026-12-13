@@ -23,12 +23,20 @@ SETTINGS = Options().settings
 class Variant:
     size: int = 1
     cache: str = "prepared"
+    reduce_sync: bool = False
+    reuse_tables: bool = False
+
+    def flags(self):
+        return dict(reduce_sync=self.reduce_sync, reuse_tables=self.reuse_tables)
 
     @property
     def label(self):
-        return "prepared" if self.cache == "prepared" else f"{self.cache}-{self.size}"
+        name = "prepared" if self.cache == "prepared" else f"{self.cache}-{self.size}"
+        return name + ("-sync" if self.reduce_sync else "") + ("-tables" if self.reuse_tables else "")
 
 
+FOCUS = [Variant(4, "compressed", sync, tables)
+         for sync, tables in ((False, False), (True, False), (False, True), (True, True))]
 BASE = Variant()
 SCREEN = [BASE] + [Variant(n, "compressed") for n in SIZES]
 
@@ -97,6 +105,8 @@ def trial(batches, variant, device, limits, *, checkpoint=P):
                 opts["prepared"] = [cache[id(s)] for s in batch]
                 timing.update(preparation_seconds=perf_counter() - tick, cache_hits=epoch * len(batch),
                               cache_misses=len(cache), cache_evictions=0)
+            else:
+                opts.update(variant.flags())
             metrics = update(model, adam, batch, **opts)
             elapsed = sync_time(device) - tick
             passes.append(dict(seconds=elapsed, metrics=metrics, timing=timing))

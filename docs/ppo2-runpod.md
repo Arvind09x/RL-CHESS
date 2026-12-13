@@ -4,6 +4,9 @@ PPO-1, Slurm, supervised training and evaluation remain independent. The origina
 CLI still defaults to reference replay. Its prepared-root mode is experimental and
 excluded here.
 
+For an existing sealed input, use the [focused replay benchmark](ppo2-focus.md).
+It includes the RunPod commands, cost model and separate acceptance check.
+
 ## Start with the sampled benchmark
 
 Keep **current collection + prepared replay**. The [CPU report](ppo2-light-cpu.md)

@@ -108,10 +108,29 @@ def inventory(root):
     return {str(p.relative_to(root)): _sha256(p) for p in paths}
 
 
-def verify_files(root, manifest):
+# Content of the original light benchmark at 4c4d441 (also bc35795).
+LIGHT_SOURCE = "533b79e901e54de90a93ee9958f52a2737591797737539add9c408fc73ff18b1"
+
+
+def load_focus(root, device, real, collector):
+    """Allow only an exact original -> reviewed replay source pair. No resealing."""
+    spec = specification(device, real, collector)
+    replay_source = spec["source"]
+    original = read(root / "collection-spec.json")["source"]
+    spec["source"] = original
+    manifest, games = load(root, spec, replay_source=replay_source)
+    return manifest, games, spec, replay_source
+
+
+def verify_files(root, manifest, *, replay_source=None):
     if read(root / "manifest.json") != manifest or digest(read(root / "collection-spec.json")) != manifest["spec"]:
         raise ValueError("collection manifest or settings changed")
-    if _sha256(P) != P_SHA or source_identity()["sha256"] != manifest["source"]:
+    expected_source = manifest["source"] if replay_source is None else replay_source
+    if expected_source != manifest["source"]:
+        pin = Path(__file__).resolve().parents[1] / "docs/ppo2-focus-source.sha256"
+        if manifest["source"] != LIGHT_SOURCE or expected_source != pin.read_text().strip():
+            raise ValueError("unsupported collection or replay source for focused benchmark")
+    if _sha256(P) != P_SHA or source_identity()["sha256"] != expected_source:
         raise ValueError("checkpoint or source changed")
     actual = inventory(root)
     expected = manifest["files"]
@@ -120,10 +139,12 @@ def verify_files(root, manifest):
             raise ValueError(f"missing, unexpected or changed journal {root / name}")
 
 
-def load(root, spec):
+def load(root, spec, *, replay_source=None):
     check_spec(root, spec)
     manifest = read(root / "manifest.json")
-    verify_files(root, manifest)
+    if manifest["source"] != spec["source"] or manifest["collector"] != spec["collector"]:
+        raise ValueError("manifest source or collector mismatch")
+    verify_files(root, manifest, replay_source=replay_source)
     games, records = audit(root, spec)
     if (records != manifest["games"] or batch_identity(games) != manifest["batch"]
             or sum(g["plies"] for g in records) != manifest["moves"]):

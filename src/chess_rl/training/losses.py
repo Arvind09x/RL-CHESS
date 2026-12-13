@@ -34,19 +34,21 @@ def policy_class_cross_entropy(logits: torch.Tensor, legal_mask: torch.Tensor,
     return loss
 
 
-def soft_wdl_cross_entropy(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+def soft_wdl_cross_entropy(logits: torch.Tensor, targets: torch.Tensor, *, checks=None) -> torch.Tensor:
     """Mean soft-target CE, retaining WDL_ORDER from the input root's player.
 
     Zero target entries select zero log-probability *before* multiplication,
     so zero mass never multiplies -inf. Unrepresentable positive-mass losses
     fail explicitly rather than being clamped or silently accepted.
     """
-    finite_matrix(logits, "WDL logits", len(WDL_ORDER))
-    validate_soft_wdl(targets, logits)
+    finite_matrix(logits, "WDL logits", len(WDL_ORDER), checks=checks)
+    validate_soft_wdl(targets, logits, checks=checks)
     log_probs = torch.log_softmax(logits, dim=1)
     supported = torch.where(targets > 0, log_probs, torch.zeros_like(log_probs))
     loss = -(targets * supported).sum(dim=1).mean()
-    if not torch.isfinite(loss):
+    if checks is not None:
+        checks.append(torch.isfinite(loss.detach()))
+    elif not torch.isfinite(loss):
         raise ValueError("WDL loss must be finite")
     return loss
 

@@ -6,15 +6,22 @@ from pathlib import Path
 
 from chess_rl.runtime import configure
 from chess_rl.training.ppo2_collection import compare_games
-from scripts.ppo2_light_inputs import collect, load, read, specification
+from scripts.ppo2_light_inputs import collect, load, load_focus, read, specification
 from scripts.ppo2_light_screen import screen
 from scripts.ppo2_light_report import report
-from scripts.ppo2_light_trials import SCREEN
+from scripts.ppo2_light_trials import FOCUS, SCREEN
 
 
 def plan(args):
     repeats = args.repeats
     moves = 128 if args.real else args.fixture_moves
+    if args.stage == "report":
+        return dict(input=str(args.input), output=str(args.output), new_games=0, updates=0)
+    if args.stage == "focus":
+        return dict(device=args.device, input=str(args.input), output=str(args.output),
+                    sample_moves=moves, new_games=0, variants=[v.label for v in FOCUS],
+                    serial_updates=2, verification_updates=8, clean_updates=8 + 4 * repeats,
+                    paired_repeats=repeats, separate_profile_updates=2 if args.device == "cuda:0" else 0, diagnostic_rows=[16, 32, 48, 64])
     return dict(device=args.device, input=str(args.input), output=str(args.output),
                 collector=args.collector, rows=16, games=48 if args.real else 2,
                 starts="standard" if args.real else "endgames",
@@ -31,7 +38,7 @@ def plan(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("stage", nargs="?", choices=("plan", "collect", "compare", "replay", "report"), default="plan")
+    p.add_argument("stage", nargs="?", choices=("plan", "collect", "compare", "replay", "focus", "report"), default="plan")
     p.add_argument("--input", type=Path, default=Path("runs/benchmarks/light-input"))
     p.add_argument("--other", type=Path, help="opposite schedule's sealed input for compare")
     p.add_argument("--device", choices=("cpu", "cuda:0"), default="cpu")
@@ -54,6 +61,7 @@ def main():
         p.error("workers/cache must be nonnegative and prefetch/repeats positive")
     if args.hourly_rate is not None and (not math.isfinite(args.hourly_rate) or args.hourly_rate < 0):
         p.error("invalid hourly rate")
+    saved = {}
     if args.stage == "report":
         saved = read(args.output / "screen.json")
         args.fixture_moves = len(saved["sample"]["selected"])
@@ -64,17 +72,30 @@ def main():
     if args.stage == "plan":
         return
     configure(args.device)
-    spec = specification(args.device, args.real, args.collector)
+    focus = args.stage == "focus" or (args.stage == "report" and "replay_source" in saved)
+    if focus:
+        manifest, games, spec, replay_source = load_focus(args.input, args.device, args.real, args.collector)
+    else:
+        spec = specification(args.device, args.real, args.collector)
     if args.stage == "collect":
         result = collect(args.input, spec, resume=args.resume, reuse=args.reuse)
         print(json.dumps({k: v for k, v in result.items() if k not in ("files", "games")}, indent=2))
-    elif args.stage in ("replay", "report"):
-        manifest, games = load(args.input, spec)
+    elif args.stage in ("replay", "focus", "report"):
+        if not focus:
+            manifest, games = load(args.input, spec)
         limits = dict(workers=args.workers, prefetch=args.prefetch, cache_bytes=args.cache_mib << 20)
         config, records, best = screen(args.input, args.output, manifest, games, spec, limits=limits,
                                        repeats=args.repeats, moves=args.fixture_moves,
-                                       report_only=args.stage == "report")
-        valid = report(args.input, args.output, manifest, config, records, best, args.hourly_rate)
+                                       report_only=args.stage == "report",
+                                       replay_source=replay_source if focus else None)
+        if args.stage == "focus":
+            from scripts.ppo2_light_profile import diagnostics
+            try:
+                diagnostics(args.input, args.output, manifest, games, spec, config, records)
+            finally:
+                valid = report(args.input, args.output, manifest, config, records, best, args.hourly_rate)
+        else:
+            valid = report(args.input, args.output, manifest, config, records, best, args.hourly_rate)
         if not valid:
             raise SystemExit("Invalid paired comparison. Inspect the report and failed trials.")
     elif args.stage == "compare":

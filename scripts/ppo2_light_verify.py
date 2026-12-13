@@ -70,7 +70,7 @@ def verify(batches, device, limits, variant=None, reference=None, *, checkpoint=
                     len(p.features) + len(p.counts) + p.old.nbytes + sum(a.nbytes for a in p.legal_ids)
                     + sum(sys.getsizeof(d) for path in p.paths for d in path) for p in cache.values())
             elif not serial:
-                opts["profile_clock"] = clock
+                opts.update(variant.flags(), profile_clock=clock)
 
             def observe(sample, replay):
                 if batch[len(decisions)] is not sample:

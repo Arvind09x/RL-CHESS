@@ -7,6 +7,8 @@ GPL-3.0-or-later: docs/notices/lczero-tfprocess-header.txt.
 Local changes: PyTorch, logical [head, displacement, depth] tables and indexed
 selection instead of the dense one-hot factorizer. No position-only cross term.
 """
+from contextlib import contextmanager
+
 import torch
 from torch import nn
 
@@ -44,3 +46,27 @@ class RelativeQKV(nn.Module):
         """sum_j alpha[i,j] V_delta, using the same dropped probabilities."""
         table = self._expanded[2] if hasattr(self, "_expanded") else self.v[:, self.index]
         return torch.einsum("bhij,hijd->bhid", probability, table)
+
+
+@contextmanager
+def replay_tables(model):
+    """Share differentiable gathers only during one owner's microbatch forwards.
+
+    Backward follows the graph edges after the temporary attributes are removed.
+    Never shadow a frozen collector, nest scopes, or leave a partial cache on OOM.
+    """
+    if not torch.is_grad_enabled() or torch.is_inference_mode_enabled():
+        raise RuntimeError("relative replay requires autograd")
+    installed = []
+    try:
+        for layer in model.modules():
+            if isinstance(layer, RelativeQKV):
+                tables = layer.q, layer.k, layer.v
+                if hasattr(layer, "_expanded") or not all(p.requires_grad for p in tables):
+                    raise RuntimeError("expected uncached trainable relative tables")
+                layer._expanded = tuple(t[:, layer.index] for t in tables)
+                installed.append(layer)
+        yield
+    finally:
+        for layer in installed:
+            del layer._expanded

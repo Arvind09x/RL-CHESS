@@ -66,16 +66,22 @@ def _probabilities(model, features, masks):
     return priors, wdl, masks
 
 
-def policy_and_value(model, features, masks):
+def policy_and_value(model, features, masks, *, checks=None):
     """Shared differentiable forward, including the raw outcome logits."""
-    validate_legal_support(masks)
-    model.eval()
+    if checks is None:
+        validate_legal_support(masks)
+        model.eval()
+    elif model.training:
+        raise ValueError("deferred replay requires an eval-mode owner")
     policy_logits, wdl_logits = model(features)
-    finite_matrix(policy_logits, "policy logits", MOVE_COUNT)
-    finite_matrix(wdl_logits, "WDL logits", len(WDL_ORDER))
+    if checks is None:
+        finite_matrix(policy_logits, "policy logits", MOVE_COUNT)
+    finite_matrix(wdl_logits, "WDL logits", len(WDL_ORDER), checks=checks)
+    # In deferred replay the normalizer owns both support and raw policy checks.
+    priors = legal_policy_probs(policy_logits, masks, checks=checks, width=MOVE_COUNT)
     if policy_logits.shape[0] != len(features) or wdl_logits.shape[0] != len(features):
         raise ValueError("model output batch must match nonterminal inputs")
-    return legal_policy_probs(policy_logits, masks), torch.softmax(wdl_logits, dim=1), wdl_logits
+    return priors, torch.softmax(wdl_logits, dim=1), wdl_logits
 
 
 class RealEvaluator:

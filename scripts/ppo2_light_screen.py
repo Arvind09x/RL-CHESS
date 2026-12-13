@@ -13,7 +13,7 @@ from chess_rl.selfplay import _write
 from chess_rl.training.search_ppo_pilot import peak_rss_bytes
 from scripts.benchmark_ppo2 import sample_tree
 from scripts.ppo2_light_inputs import read, verify_files, workspace
-from scripts.ppo2_light_trials import BASE, SCREEN, Variant, sample_games, trial
+from scripts.ppo2_light_trials import BASE, FOCUS, SCREEN, Variant, sample_games, trial
 from scripts.ppo2_light_verify import check_metrics, verify
 
 
@@ -78,40 +78,48 @@ def execute(batches, variant, device, limits, oracle, warmup=None):
             torch.cuda.empty_cache()
 
 
-def schedule(repeats, run):
+def schedule(repeats, run, *, focus=False):
     """The same deterministic walk drives new, interrupted and report-only sessions."""
-    baseline = run("screen", BASE)
+    variants = FOCUS if focus else SCREEN
+    baseline = run("screen", variants[0])
     if not baseline["ok"]:
         return None
     choices = []
-    for v in SCREEN[1:]:
+    for v in variants[1:]:
         row = run("screen", v)
         if row["ok"]:
             choices.append((row["seconds"], v))
     if not choices:
         return None
     best = min(choices, key=lambda pair: pair[0])[1]
-    dense = Variant(best.size, "dense")
-    row = run("screen", dense)
-    if row["ok"]:
-        choices.append((row["seconds"], dense))
-    best = min(choices, key=lambda pair: pair[0])[1]
-    pair = (BASE, best)
+    if not focus:
+        dense = Variant(best.size, "dense")
+        row = run("screen", dense)
+        if row["ok"]:
+            choices.append((row["seconds"], dense))
+        best = min(choices, key=lambda pair: pair[0])[1]
+    pair = (variants[0], best)
     for i in range(repeats):
         for v in pair if i % 2 == 0 else pair[::-1]:
             run(f"pair-{i + 1:03d}", v)
     return best.label
 
 
-def screen(root, output, manifest, games, spec, *, limits, repeats, moves, report_only=False):
+def screen(root, output, manifest, games, spec, *, limits, repeats, moves, report_only=False, replay_source=None):
     sample, batches = sample_games(games, spec["real"], moves)
     device = spec["runtime"]["device"]
     config = dict(input_sha256=digest(manifest), sample=sample, limits=limits, repeats=repeats, device=device,
                   runtime=spec["runtime"], source=spec["source"], checkpoint=spec["plan"]["checkpoint"],
                   revision=manifest["revision"], collector=spec["collector"])
+    focus = replay_source is not None
+    if focus:
+        config.update(replay_source=replay_source, baseline=FOCUS[0].label,
+                      replay_revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip())
     marker = output / "screen.json"
     if report_only:
         config = read(marker)
+        if config.get("replay_source") != replay_source:
+            raise ValueError("report mode or replay source changed")
         if config["input_sha256"] != digest(manifest) or config["sample"] != sample:
             raise ValueError("report does not match this input or sample")
     with workspace(output, marker.name):
@@ -125,7 +133,8 @@ def screen(root, output, manifest, games, spec, *, limits, repeats, moves, repor
         def run(stage, variant):
             key = f"{stage}-{variant.label}"
             path = output / (key + ".json")
-            tag = dict(config=digest(config), stage=stage, variant=asdict(variant), label=variant.label)
+            fields = asdict(variant) if focus else dict(size=variant.size, cache=variant.cache)
+            tag = dict(config=digest(config), stage=stage, variant=fields, label=variant.label)
             if path.exists() or report_only:
                 row = read(path)
                 if any(row[k] != v for k, v in tag.items()):
@@ -142,7 +151,10 @@ def screen(root, output, manifest, games, spec, *, limits, repeats, moves, repor
             return row
 
         try:
-            best = schedule(config["repeats"], run)
+            best = schedule(config["repeats"], run, focus=focus)
         finally:
-            verify_files(root, manifest)
+            if focus:
+                verify_files(root, manifest, replay_source=replay_source)
+            else:
+                verify_files(root, manifest)
         return config, records, best

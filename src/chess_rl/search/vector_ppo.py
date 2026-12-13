@@ -81,9 +81,9 @@ def chronological_prefix(x):
     return torch.stack(columns, 1)
 
 
-def evaluate_tree(trace, plan, priors, values):
+def evaluate_tree(trace, plan, priors, values, *, non_blocking=False):
     def tensor(array):
-        return torch.from_numpy(array).to(priors.device)
+        return torch.from_numpy(array).to(priors.device, non_blocking=non_blocking)
 
     if not plan.sources.any():  # terminal-only tree has no actor gradient through WDL
         values = values.detach()
@@ -106,10 +106,11 @@ def evaluate_tree(trace, plan, priors, values):
     return MoveReplay(chosen, (chosen - tensor(plan.old)).exp(), trace.root_visits)
 
 
-def network(model, features, legal_ids, rows, recompute):
+def network(model, features, legal_ids, rows, recompute, *, checks=None):
     """Evaluate the same fixed-size network calls as the collection owner."""
     parameter = next(model.parameters())
     priors, values = [], []
+    asynchronous = checks is not None
     for start in range(0, len(features), rows):
         ids = legal_ids[start:start + rows]
         x = np.empty((rows, *FEATURE_SHAPE), np.float32)
@@ -120,12 +121,14 @@ def network(model, features, legal_ids, rows, recompute):
         flat = np.repeat(np.arange(len(ids), dtype=np.int64) * MOVE_COUNT, list(map(len, ids)))
         flat += np.concatenate(ids)
         mask.reshape(-1)[flat] = True
-        args = model, torch.from_numpy(x).to(parameter), torch.from_numpy(mask).to(parameter.device)
+        args = (model, torch.from_numpy(x).to(parameter, non_blocking=asynchronous),
+                torch.from_numpy(mask).to(parameter.device, non_blocking=asynchronous))
         if recompute:
             p, w, _ = checkpoint(policy_and_value, *args, use_reentrant=False, preserve_rng_state=False)
         else:
-            p, w, _ = policy_and_value(*args)
-        priors.append(p.flatten().index_select(0, torch.from_numpy(flat).to(parameter.device)).float().double())
+            p, w, _ = policy_and_value(*args, checks=checks)
+        indices = torch.from_numpy(flat).to(parameter.device, non_blocking=asynchronous)
+        priors.append(p.flatten().index_select(0, indices).float().double())
         w = w[:len(ids)].float()
         values.append((w[:, 0] - w[:, 2]).double())
     return torch.cat(priors), torch.cat(values)

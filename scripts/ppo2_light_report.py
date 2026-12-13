@@ -2,10 +2,12 @@
 from math import ceil
 from statistics import median
 
+from chess_rl.evaluation.matches import digest
 from chess_rl.selfplay import _write
+from scripts.ppo2_light_inputs import read
 
 
-def summarize(records, best):
+def summarize(records, best, baseline="prepared"):
     pairs = {}
     failed = set()
     for row in records.values():
@@ -13,10 +15,10 @@ def summarize(records, best):
             failed.add(row["label"])
         elif row["stage"] != "screen":
             pairs.setdefault(row["label"], []).append(row)
-    valid = bool(best and best in pairs and "prepared" in pairs and not failed.intersection((best, "prepared")))
+    valid = bool(best and best in pairs and baseline in pairs and not failed.intersection((best, baseline)))
     summary = {}
     if valid:
-        for name in ("prepared", best):
+        for name in (baseline, best):
             rows = pairs[name]
             times = [r["seconds"] for r in rows]
             summary[name] = dict(median=median(times), minimum=min(times), maximum=max(times),
@@ -24,9 +26,9 @@ def summarize(records, best):
                                  warm=median(r["passes"][1]["seconds"] for r in rows))
     result = "Invalid comparison"
     if valid:
-        a, b = summary["prepared"], summary[best]
+        a, b = summary[baseline], summary[best]
         if a["maximum"] < b["minimum"]:
-            result = "Prepared was faster in this sample"
+            result = f"{baseline.capitalize()} was faster in this sample"
         elif b["maximum"] < a["minimum"]:
             result = f"{best} was faster in this sample"
         else:
@@ -34,8 +36,46 @@ def summarize(records, best):
     return valid, summary, result
 
 
+def diagnostic_lines(output, config):
+    path = output / "diagnostics.json"
+    if not path.exists():
+        return ["", "Network and profiler diagnostics pending."]
+    data = read(path)
+    if data["config"] != digest(config):
+        raise ValueError("diagnostic results belong to a different screen")
+    lines = ["", "## Network only", "",
+             "Resident journal inputs, both heads, two warmups. Synchronized medians. Replay stays at 16 rows.",
+             "", "| Rows | Forward ms | Backward ms | Combined ms | F rows/s | B rows/s | F+B rows/s | Peak GiB |",
+             "|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for row in data["rows"]:
+        values = [f"{row[key][part] * scale:.2f}" for key, scale in (("seconds", 1000), ("rows_per_second", 1))
+                  for part in ("forward", "backward", "combined")]
+        peak = "—" if row["allocated"] is None else f"{row['allocated']/2**30:.2f}"
+        lines.append(f"| {row['rows']} | " + " | ".join(values) + f" | {peak} |")
+    if data["profiles"]:
+        lines += ["", "## Instrumented replay", "",
+                  f"One separate {data['moves']}-move update per trace, including Adam. "
+                  "API durations are host time. Gaps between device activities include profiler overhead "
+                  "and exclude overlapping kernels and copies. See diagnostics.json for offsets and counts."]
+    for label, profile in data["profiles"].items():
+        count, us = profile["calls"], profile["cpu_us"]
+        lines += ["", f"### {label}", "",
+                  f"{count.get('kernel', 0)} kernels. {count.get('launch', 0)} launches "
+                  f"({us.get('launch', 0)/1000:.2f} ms), {count.get('synchronize', 0)} synchronization calls "
+                  f"({us.get('synchronize', 0)/1000:.2f} ms), {count.get('aten::_local_scalar_dense', 0)} scalar reads.",
+                  f"Forward and backward host ranges {us.get('ppo2.forward', 0)/1000:.2f} and "
+                  f"{us.get('ppo2.backward', 0)/1000:.2f} ms. "
+                  f"Device gaps {profile['gap_us']/1000:.2f} ms of {profile['span_us']/1000:.2f} ms. "
+                  f"Trace [open]({profile['trace']})."]
+        for name, key in (("CPU", "self_cpu_time_total"), ("CUDA", "self_device_time_total")):
+            top = ", ".join(f"`{op['name']}` {op['us']/1000:.2f} ms" for op in profile[key][:5])
+            lines.append(f"- Highest {name} self times include {top or 'no recorded operators'}.")
+    return lines
+
+
 def report(root, output, manifest, config, records, best, price):
-    valid, stats, result = summarize(records, best)
+    baseline = config.get("baseline", "prepared")
+    valid, stats, result = summarize(records, best, baseline)
     n = len(config["sample"]["selected"])
     moves, elapsed = manifest["moves"], manifest["collection_seconds"]
     limits = config["limits"]
@@ -75,6 +115,20 @@ def report(root, output, manifest, config, records, best, price):
                      f"{round(peak / 2**20, 3) if peak is not None else '—'} | "
                      f"{checked[0]['metrics']['max_abs_ratio_deviation']:.2g} | "
                      f"{max(p['max_abs_gradient_difference'] for p in checked):.2g} |")
+    if "replay_source" in config:
+        lines += ["", "## Compressed-4 comparisons", "",
+                  "Single clean screens. The sync option batches validation and transfers. The tables option shares relative Q/K/V.",
+                  "", "| Variant | Two updates s | Peak allocated GiB | Peak reserved GiB | Median GPU use |",
+                  "|---|---:|---:|---:|---:|"]
+        for r in records.values():
+            if r["stage"] == "screen" and r["ok"]:
+                memory = ["—" if r[k] is None else f"{r[k] / 2**30:.2f}" for k in ("allocated", "reserved")]
+                use = f"{median(r['gpu_utilization']):g}%" if r["gpu_utilization"] else "—"
+                lines.append(f"| {r['label']} | {r['seconds']:.3f} | {memory[0]} | {memory[1]} | {use} |")
+        if valid and real and config["device"] == "cuda:0":
+            seconds = stats[best]["median"]
+            lines += ["", f"Paired speedup over {baseline} {stats[baseline]['median']/seconds:.2f}×. "
+                      f"Challenger median {seconds:.2f} s against 30–40 s target and 22.8 s stretch goal."]
     lines += ["", "## Screen profiles", "",
               "Seconds across both instrumented updates. Preparation and exposed wait are cold-pass values. "
               "Worker time may overlap replay. Prepared runs synchronously.",
@@ -123,6 +177,8 @@ def report(root, output, manifest, config, records, best, price):
               "", "Both sampled updates checked in the screen against serial decisions, losses, clipping, "
               "gradients, parameters and Adam state. Frozen limit 1e-6, tensor atol 1e-6 and rtol 1e-5. "
               "Repeats recheck losses and counts. Full acceptance remains pending.", ""]
+    if "replay_source" in config:
+        lines.extend(diagnostic_lines(output, config))
     _write(output / "results.json", dict(config=config, stats=stats, best=best if valid else None,
            conclusion=result, projections=projections, journal_bytes=size, collection_seconds=elapsed,
            collection=manifest["collector"], mean_rows=manifest["mean_rows"],

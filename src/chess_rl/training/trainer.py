@@ -28,6 +28,18 @@ class LossWeights:
 
 
 @dataclass(frozen=True)
+class SearchOnlyWeights:
+    """Only valid with a frozen PPO order. Never accepted by supervised_step."""
+    policy: float = 1.
+    wdl: float = 0.
+
+    def __post_init__(self):
+        if (type(self.policy) not in (int, float) or type(self.wdl) not in (int, float)
+                or self.policy != 1 or self.wdl != 0):
+            raise ValueError("search-only PPO requires weights (1, 0)")
+
+
+@dataclass(frozen=True)
 class StepMetrics:
     batch_size: int
     policy_loss: float

@@ -18,7 +18,7 @@ from chess_rl.selfplay import _read, _write
 from chess_rl.selfplay_execution import Execution
 from .checkpoints import PPOOrder, load_inference, restore_training, save_checkpoint
 from .losses import soft_wdl_cross_entropy
-from .trainer import LossWeights, finite_tensors
+from .trainer import LossWeights, SearchOnlyWeights, finite_tensors
 
 
 RATIO_ATOL = 1e-6
@@ -201,6 +201,25 @@ def _observe_replay(model, row):
             row["replay_shapes"] = [dict(shape=list(s), forwards=n) for s, n in sorted(shapes.items())]
 
 
+def ppo_weights(value_weight):
+    if type(value_weight) not in (float, int) or not isfinite(value_weight) or value_weight < 0:
+        raise ValueError("expected a nonnegative finite outcome weight")
+    return SearchOnlyWeights() if value_weight == 0 else LossWeights(1., value_weight)
+
+
+def check_gradients(model, samples, value_weight):
+    # Every nonterminal backup except the very last one feeds a later root
+    # decision. Permit absent WDL gradients only when no such backup exists.
+    missing = {n for n, p in model.named_parameters() if p.grad is None}
+    if missing:
+        head = {n for n, _ in model.named_parameters() if n.startswith("wdl_head.")}
+        if value_weight or missing != head or any(
+                t.terminal_reason is None for s in samples for t in s.trace.traversals[:-1]):
+            raise ValueError("missing PPO parameter gradient")
+    if not finite_tensors(p.grad for p in model.parameters() if p.grad is not None):
+        raise ValueError("nonfinite PPO parameter gradient")
+
+
 @torch.inference_mode(False)
 @torch.enable_grad()
 def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, leaf_batch_size=1,
@@ -209,8 +228,9 @@ def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, l
     """Accumulate at fixed weights. Verification records each move and stops before Adam."""
     if verify_moves is not None and (not check_behavior or len(verify_moves) != len(samples)):
         raise ValueError("verification requires the initial behavior check and one row per sample")
-    if not samples or not isfinite(value_weight) or value_weight <= 0:
-        raise ValueError("a nonempty minibatch and a positive finite outcome weight are required")
+    ppo_weights(value_weight)
+    if not samples:
+        raise ValueError("a nonempty minibatch is required")
     if prepared is None:
         if reuse_root:
             raise ValueError("root reuse requires prepared replay")
@@ -272,22 +292,27 @@ def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, l
                            decisions=ratios.numel())
             metrics["decisions"] += ratios.numel()
             actor = replay.ppo_loss(sample.advantage, clip_epsilon=clip_epsilon)
-            if reuse_root:
-                logits = replay.root_logits
+            if value_weight:
+                if reuse_root:
+                    logits = replay.root_logits
+                else:
+                    state = make_state(trace.initial_fen, trace.moves_uci, history_complete=trace.history_complete)
+                    features = torch.from_numpy(encode_position(state).features[None]).to(next(model.parameters()))
+                    _, logits = model(features)
+                target = torch.zeros_like(logits)
+                target[0, sample.outcome_class] = 1
+                outcome = soft_wdl_cross_entropy(logits, target)
             else:
-                state = make_state(trace.initial_fen, trace.moves_uci, history_complete=trace.history_complete)
-                features = torch.from_numpy(encode_position(state).features[None]).to(next(model.parameters()))
-                _, logits = model(features)
-            target = torch.zeros_like(logits)
-            target[0, sample.outcome_class] = 1
-            outcome = soft_wdl_cross_entropy(logits, target)
+                outcome = actor.new_zeros(())
             if check_behavior and i == 0:
                 head = tuple(model.wdl_head.parameters())
                 for name, loss in (("ppo", actor), ("outcome", outcome)):
+                    if not loss.requires_grad:
+                        continue
                     grads = torch.autograd.grad(loss, head, retain_graph=True, allow_unused=True)
                     metrics[f"{name}_value_head_grad_norm"] = sum(
                         grad.detach().norm().item() ** 2 for grad in grads if grad is not None) ** 0.5
-            loss = (actor + value_weight * outcome) / count
+            loss = (actor + value_weight * outcome if value_weight else actor) / count
             values = [actor.detach(), outcome.detach(), deviation.max(), torch.isfinite(loss)]
             if timing is not None:
                 low, high = ratios < 1 - clip_epsilon, ratios > 1 + clip_epsilon
@@ -318,9 +343,7 @@ def update_minibatch(model, optimizer, samples, *, clip_epsilon, value_weight, l
                 metrics["terms_changed"] += int(changed)
                 metrics["min_ratio"] = min(metrics["min_ratio"], low)
                 metrics["max_ratio"] = max(metrics["max_ratio"], high)
-        grads = [p.grad for p in model.parameters()]
-        if any(g is None for g in grads) or not finite_tensors(grads):
-            raise ValueError("every model parameter requires a finite PPO minibatch gradient")
+        check_gradients(model, samples, value_weight)
         if timing is not None and events:
             # The finite-gradient check above has completed all queued backwards.
             for name, start, end in events:
@@ -351,8 +374,9 @@ class TrainSettings:
         if (type(self.shuffle_seed) is not int or self.shuffle_seed < 0
                 or any(type(n) is not int or n < 1 for n in (self.batch_size, self.leaf_batch_size))
                 or not 0 <= self.clip_epsilon < 1 or not 0 <= self.gae_lambda <= 1
-                or not all(isfinite(x) and x > 0 for x in (self.learning_rate, self.value_weight))):
+                or not isfinite(self.learning_rate) or self.learning_rate <= 0):
             raise ValueError("invalid PPO training settings")
+        ppo_weights(self.value_weight)
 
 
 def train_game(directory, game, initial_checkpoint, source_sha256, settings, *, stop_after_updates=None):
@@ -428,7 +452,7 @@ def _train(directory, games, identity, initial_checkpoint, source_sha256, settin
         else:
             _write(path, value)
 
-    weights = LossWeights(1., settings.value_weight)
+    weights = ppo_weights(settings.value_weight)
     if previous_update is None:
         model = initial_checkpoint.model
         optimizer = torch.optim.Adam(model.parameters(), lr=settings.learning_rate, foreach=False, fused=False)

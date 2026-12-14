@@ -16,8 +16,7 @@ from chess_rl.model.relative import replay_tables
 from chess_rl.runtime import configure
 from chess_rl.search.vector_ppo import evaluate_tree, network, prepare_vector
 from .losses import soft_wdl_cross_entropy
-from .search_ppo import RATIO_ATOL
-from .trainer import finite_tensors
+from .search_ppo import RATIO_ATOL, check_gradients, ppo_weights
 
 
 def _worker_init():
@@ -101,10 +100,10 @@ class Preparation:
             yield sample, plan
 
 
-def replay_group(model, group, rows, recompute, *, checks=None, reuse_tables=False, fills=None):
+def replay_group(model, group, rows, recompute, *, checks=None, reuse_tables=False, fills=None, supervise=True):
     if recompute and (reuse_tables or checks is not None):
         raise ValueError("focused replay requires retained activations")
-    outputs = _replay_group(model, group, rows, recompute, checks, fills)
+    outputs = _replay_group(model, group, rows, recompute, checks, fills, supervise)
     if not reuse_tables:
         return outputs
     with replay_tables(model):
@@ -112,7 +111,7 @@ def replay_group(model, group, rows, recompute, *, checks=None, reuse_tables=Fal
         return iter(list(outputs))
 
 
-def _replay_group(model, group, rows, recompute, checks, fills):
+def _replay_group(model, group, rows, recompute, checks, fills, supervise):
     """Network calls may span move boundaries. Only the last call needs suffix padding."""
     if any((sample.collection_batch_size or 1) != rows for sample, _ in group):
         raise ValueError("replay must use the recorded network shape")
@@ -125,12 +124,15 @@ def _replay_group(model, group, rows, recompute, checks, fills):
         n, k = len(plan.legal_ids), sum(map(len, plan.legal_ids))
         replay = evaluate_tree(sample.trace, plan, p[edge:edge+k], v[node:node+n],
                                non_blocking=asynchronous)
-        # Match the independent one-row outcome forward and its gradient.
-        x = torch.from_numpy(features[node:node+1]).to(next(model.parameters()), non_blocking=asynchronous)
-        _, logits = model(x)
-        target = torch.zeros_like(logits)
-        target[0, sample.outcome_class] = 1
-        yield sample, replay, soft_wdl_cross_entropy(logits, target, checks=checks)
+        outcome = None
+        if supervise:
+            # Keep the independent one-row outcome forward for PPO-2.
+            x = torch.from_numpy(features[node:node+1]).to(next(model.parameters()), non_blocking=asynchronous)
+            _, logits = model(x)
+            target = torch.zeros_like(logits)
+            target[0, sample.outcome_class] = 1
+            outcome = soft_wdl_cross_entropy(logits, target, checks=checks)
+        yield sample, replay, outcome
         node += n
         edge += k
 
@@ -141,6 +143,7 @@ def vector_update(model, optimizer, samples, *, preparation, microbatch, leaf_ba
                   reduce_sync=False, reuse_tables=False, profile_ranges=False):
     if not samples or microbatch < 1 or verify_moves is not None:
         raise ValueError("invalid vectorized update")
+    ppo_weights(value_weight)
     model.eval()
     optimizer.zero_grad(set_to_none=True)
     decisions = outside = changed = 0
@@ -159,17 +162,20 @@ def vector_update(model, optimizer, samples, *, preparation, microbatch, leaf_ba
             with scope("ppo2.forward"):
                 fills = []
                 outputs = replay_group(model, group, rows, activation_checkpointing,
-                                       checks=checks, reuse_tables=reuse_tables, fills=fills)
+                                       checks=checks, reuse_tables=reuse_tables, fills=fills,
+                                       supervise=bool(value_weight))
                 for sample, replay, outcome in outputs:
                     if observe:
                         observe(sample, replay)
                     actor = replay.ppo_loss(sample.advantage, clip_epsilon=clip_epsilon)
-                    losses.append((actor + value_weight * outcome) / len(samples))
+                    loss = actor if outcome is None else actor + value_weight * outcome
+                    losses.append(loss / len(samples))
                     r = replay.ratios.detach()
                     low, high = r < 1 - clip_epsilon, r > 1 + clip_epsilon
                     clipped = low if sample.advantage < 0 else high if sample.advantage > 0 else low & high
                     deviation = (r - 1).abs()
-                    row = torch.stack((actor.detach(), outcome.detach(), deviation.max(), (low | high).sum(),
+                    reported = outcome.detach() if outcome is not None else actor.new_zeros(())
+                    row = torch.stack((actor.detach(), reported, deviation.max(), (low | high).sum(),
                                        clipped.sum(), deviation.sum(), r.min(), r.max()))
                     decisions += len(r)
                     if reduce_sync:
@@ -206,15 +212,14 @@ def vector_update(model, optimizer, samples, *, preparation, microbatch, leaf_ba
                 torch.autograd.backward(losses)
             if profile_clock:
                 timing["backward_seconds"] = timing.get("backward_seconds", 0.) + profile_clock() - backward
-        grads = [p.grad for p in model.parameters()]
-        if any(g is None for g in grads) or not finite_tensors(grads):
-            raise ValueError("missing or nonfinite parameter gradient")
+        check_gradients(model, samples, value_weight)
         # Never retry an uncertain Adam step. A failure aborts to the durable cursor.
         optimizer.step()
         calls = sum(len(g["fills"]) for g in groups)
         positions = sum(sum(g["fills"]) for g in groups)
         timing.update(network_rows=rows, search_calls=calls, search_positions=positions,
-                      padding_rows=calls * rows - positions, microbatches=groups, outcome_calls=len(samples),
+                      padding_rows=calls * rows - positions, microbatches=groups,
+                      outcome_calls=len(samples) if value_weight else 0,
                       vector_seconds=perf_counter() - start, cache_peak_bytes=preparation.peak,
                       cache_hits=preparation.hits, cache_misses=preparation.misses,
                       cache_evictions=preparation.evictions, prepared_bytes=preparation.prepared_bytes,

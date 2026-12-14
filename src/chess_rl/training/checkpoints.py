@@ -29,7 +29,7 @@ from torch import nn
 from chess_rl.contracts import AdapterConfig
 from chess_rl.model import ChessNetwork
 from chess_rl.supervised import SupervisedDataset
-from .trainer import LossWeights
+from .trainer import LossWeights, SearchOnlyWeights
 
 if TYPE_CHECKING:
     from .mixed_state import MixedState
@@ -270,7 +270,7 @@ class TrainingCheckpoint:
     config: ModelConfig
     checkpoint_id: str
     provenance: dict
-    weights: LossWeights
+    weights: LossWeights | SearchOnlyWeights
     progress: Progress
     data_order: DataOrder | None
     mixed_state: MixedState | None = None
@@ -380,7 +380,7 @@ def _optimizer_payload(model, optimizer):
     return dict(kind=kind, defaults=defaults, groups=groups, state=optimizer.state_dict())
 
 
-def _restore_optimizer(model, payload, progress):
+def _restore_optimizer(model, payload, progress, wdl_steps=None):
     _fields(payload, ("kind", "defaults", "groups", "state"), "optimizer")
     kind = payload["kind"]
     _require(kind in OPTIMIZER_CLASSES, "unsupported optimizer version/configuration")
@@ -415,9 +415,13 @@ def _restore_optimizer(model, payload, progress):
         for index, name in zip(indices, group["names"]):
             param_options[index] = (named[name], group["options"])
     _require(ids == list(range(len(named))), "Adam parameter IDs/order mismatch")
+    # Adam skips parameters with grad=None. A terminal-only search minibatch
+    # legitimately leaves the entire private WDL head's moment clock unchanged.
+    clocks = {i: wdl_steps if wdl_steps is not None and name.startswith("wdl_head.") else progress.step
+              for i, name in zip(ids, flattened, strict=True)}
     states = saved["state"]
     _require(type(states) is dict and all(type(k) is int for k in states)
-             and set(states) == (set(ids) if progress.step else set()), "missing/extra Adam state")
+             and set(states) == {i for i, step in clocks.items() if step}, "missing/extra Adam state")
     for index, state in states.items():
         param, options = param_options[index]
         fields = {"step", "exp_avg", "exp_avg_sq"} | ({"max_exp_avg_sq"} if options["amsgrad"] else set())
@@ -425,7 +429,7 @@ def _restore_optimizer(model, payload, progress):
         step = state["step"]
         _require(type(step) is torch.Tensor and step.device.type == "cpu" and step.shape == ()
                  and step.dtype in (torch.float32, torch.float64) and not step.requires_grad
-                 and bool(torch.isfinite(step)) and step.item() == progress.step, "Adam step/progress mismatch")
+                 and bool(torch.isfinite(step)) and step.item() == clocks[index], "Adam step/progress mismatch")
         for name in fields - {"step"}:
             tensor = state[name]
             _require(type(tensor) is torch.Tensor and tensor.device.type == "cpu" and not tensor.requires_grad
@@ -518,6 +522,9 @@ def _validate_payload(payload, expected_config=None):
     ppo = payload["version"] in (PPO_CHECKPOINT_VERSION, CUDA_PPO_CHECKPOINT_VERSION)
     order_field = "ppo_order" if ppo else ("mixed_state" if mixed else "data_order")
     fields = {"optimizer", "weights", "progress", order_field, "rng", "runtime"}
+    search_only = ppo and training["weights"].get("wdl") == 0
+    if search_only:
+        fields.add("wdl_steps")
     _fields(training, fields | {"cuda_runtime"} if cuda else fields, "training state")
     if cuda:
         _validate_cuda_runtime(training["cuda_runtime"])
@@ -527,7 +534,12 @@ def _validate_payload(payload, expected_config=None):
     _fields(training["progress"], Progress.__dataclass_fields__, "progress")
     progress = Progress(**training["progress"])
     _fields(training["weights"], LossWeights.__dataclass_fields__, "loss weights")
-    weights = LossWeights(**training["weights"])
+    weights = (SearchOnlyWeights if search_only else LossWeights)(**training["weights"])
+    if search_only:
+        _require(type(training["wdl_steps"]) is int and 0 <= training["wdl_steps"] <= progress.step,
+                 "invalid search-only WDL step count")
+        _require(payload["provenance"].get("settings", {}).get("value_weight") == 0
+                 and training["optimizer"]["kind"] == "Adam", "invalid search-only PPO configuration")
     if ppo:
         _fields(training["ppo_order"], PPOOrder.__dataclass_fields__, "PPO order")
         order = PPOOrder(**training["ppo_order"])
@@ -567,7 +579,7 @@ def _validate_payload(payload, expected_config=None):
                  and training["runtime"]["matmul_precision"] == "highest",
                  "CUDA resume requires strict deterministic float32 runtime")
     numpy_state = _validate_rng(training["rng"], cuda=cuda)
-    optimizer = _restore_optimizer(model, training["optimizer"], progress)
+    optimizer = _restore_optimizer(model, training["optimizer"], progress, training.get("wdl_steps"))
     return model, optimizer, config, weights, progress, order, numpy_state
 
 
@@ -584,7 +596,8 @@ def save_checkpoint(path, *, model, optimizer, checkpoint_id, provenance, weight
     try:
         from .mixed_state import MixedState
         from .round_sampling import RoundSamplingState
-        _require(type(weights) is LossWeights and type(progress) is Progress,
+        _require((type(weights) is LossWeights or (ppo_order is not None and type(weights) is SearchOnlyWeights))
+                 and type(progress) is Progress,
                  "save requires LossWeights and Progress")
         if ppo_order is not None:
             _require(type(ppo_order) is PPOOrder and data_order is None and mixed_state is None,
@@ -620,6 +633,9 @@ def save_checkpoint(path, *, model, optimizer, checkpoint_id, provenance, weight
             training=dict(optimizer=_optimizer_payload(model, optimizer), weights=asdict(weights),
                           progress=asdict(progress), rng=_rng_state(), runtime=runtime_config()))
         payload["training"][order_key] = asdict(order)
+        if type(weights) is SearchOnlyWeights:
+            state = optimizer.state.get(next(model.wdl_head.parameters()))
+            payload["training"]["wdl_steps"] = int(state["step"].item()) if state else 0
         if cuda:
             payload["training"]["rng"]["cuda"] = dict(device="cuda:0", state=torch.cuda.get_rng_state(0))
             payload["training"]["cuda_runtime"] = cuda_runtime_config()
@@ -680,7 +696,7 @@ def restore_training(path, *, expected_config, expected_provenance, dataset=None
         ppo = payload["version"] in (PPO_CHECKPOINT_VERSION, CUDA_PPO_CHECKPOINT_VERSION)
         _require(ppo == (expected_ppo_batch is not None), "PPO resume requires its frozen trace batch")
         if expected_weights is not None:
-            _require(type(expected_weights) is LossWeights, "expected_weights must be LossWeights")
+            _require(type(expected_weights) is type(weights), "incompatible loss weights")
             _same(asdict(weights), asdict(expected_weights), "loss weights")
         if expected_optimizer is not None:
             _same({k: v for k, v in payload["training"]["optimizer"].items() if k != "state"},
@@ -731,7 +747,8 @@ def restore_training(path, *, expected_config, expected_provenance, dataset=None
             state = payload["training"]["rng"]["cuda"]["state"]
             torch.Generator(device="cuda:0").set_state(state)
             model.to("cuda:0")
-            optimizer = _restore_optimizer(model, payload["training"]["optimizer"], progress)
+            optimizer = _restore_optimizer(model, payload["training"]["optimizer"], progress,
+                                           payload["training"].get("wdl_steps"))
             for parameter, values in optimizer.state.items():
                 _require(values["step"].device.type == "cpu", "Adam step must stay on CPU")
                 _require(all(t.device == parameter.device for n, t in values.items() if n != "step"),

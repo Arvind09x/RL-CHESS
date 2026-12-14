@@ -31,13 +31,22 @@ def log_norm(update):
         norms = []
 
         def before_step(*_):
-            norm = torch.stack([p.grad.detach().double().norm() for p in model.parameters()]).norm().item()
-            if not isfinite(norm):
+            # Keep one host transfer and skip an unused terminal-only WDL head.
+            parts = {name: p.grad.detach().double().norm()
+                     for name, p in model.named_parameters() if p.grad is not None}
+            values = [torch.stack(list(parts.values())).norm()]
+            if kwargs["value_weight"] == 0:
+                wdl = [v for k, v in parts.items() if k.startswith("wdl_head.")]
+                values.append(torch.stack(wdl).norm() if wdl else values[0].new_zeros(()))
+            norm = torch.stack(values).tolist()
+            if not all(map(isfinite, norm)):
                 raise ValueError("nonfinite gradient norm")
             norms.append(norm)
 
         with optimizer.register_step_pre_hook(before_step):
             result = update(model, optimizer, *args, **kwargs)
         norm, = norms
-        return result | dict(global_gradient_norm=norm)
+        if len(norm) == 2:
+            result["value_head_gradient_norm"] = norm[1]
+        return result | dict(global_gradient_norm=norm[0])
     return checked

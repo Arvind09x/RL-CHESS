@@ -1,4 +1,4 @@
-"""Isolated PPO-2 lineage, strict same-runtime continuation and completed-rollout fork."""
+"""Isolated PPO-2 and PPO-3 lineages, strict same-runtime continuation and completed-rollout fork."""
 from dataclasses import asdict, dataclass, replace
 import fcntl
 from math import ceil
@@ -28,6 +28,8 @@ P_SHA = "cf7442ee28969d7d93f5ab37a4829400f2c73efb319b6b08a1717d7adfe26dd2"
 
 @dataclass(frozen=True)
 class Options:
+    launcher = "ppo2-v1"
+    manifest = "ppo2.json"
     device: str = "cuda:0"
     purpose: str = "fixture"
     schedule: Schedule | None = None
@@ -62,9 +64,26 @@ class Options:
         return TrainSettings(batch_size=128, leaf_batch_size=self.schedule.padded_rows if self.schedule else 16)
 
 
+@dataclass(frozen=True)
+class PPO3Options(Options):
+    """PPO-2 production preset with only outcome supervision disabled."""
+    launcher = "ppo3-search-only-v1"
+    manifest = "ppo3.json"
+    purpose: str = "production"
+    schedule: Schedule = Schedule(network_rows=264)
+    trainer: str = "vectorized"
+    microbatch: int = 4
+    reduce_sync: bool = True
+    reuse_tables: bool = True
+
+    @property
+    def settings(self):
+        return replace(super().settings, value_weight=0.)
+
+
 def identity(opts, path, sha):
     plan = collection_plan(path, sha, opts.device, opts.schedule)
-    run = dict(schema="search-ppo-rollouts-v1", launcher="ppo2-v1", settings=asdict(opts.settings), beta=.20,
+    run = dict(schema="search-ppo-rollouts-v1", launcher=opts.launcher, settings=asdict(opts.settings), beta=.20,
                games_per_rollout=2 if opts.purpose == "fixture" else 48, device=opts.device,
                initial_sha256=sha, retain_activations=not opts.recompute, execution=plan["execution"],
                **move_temperature_settings(30))
@@ -72,7 +91,7 @@ def identity(opts, path, sha):
         run["ppo2_execution"] = opts.execution_identity
     root = Path(__file__).resolve().parents[3]
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    return dict(schema="ppo2-v1", revision=revision, source=source_identity()["sha256"],
+    return dict(schema=opts.launcher, revision=revision, source=source_identity()["sha256"],
                 runtime=session_runtime(opts.device, plan), options=asdict(opts), run=run,
                 collector="scaled" if opts.schedule else "current", active=plan["max_active_games"])
 
@@ -147,6 +166,8 @@ def run(root, checkpoint, opts, rollouts, *, fork_from=None, through=0, sha=P_SH
     if not 1 <= rollouts <= 10 or not 0 <= through <= rollouts or bool(fork_from) != bool(through):
         raise ValueError("invalid cumulative rollout or fork boundary")
     if fork_from:
+        if isinstance(opts, PPO3Options):
+            raise ValueError("PPO-3 must start from P or resume its own directory")
         fork_from = Path(fork_from).resolve()
         if root == fork_from or root in fork_from.parents or fork_from in root.parents:
             raise ValueError("fork needs a separate directory")
@@ -156,14 +177,14 @@ def run(root, checkpoint, opts, rollouts, *, fork_from=None, through=0, sha=P_SH
     root.mkdir(exist_ok=True, parents=True)
     with (root / "run.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        manifest = root / "ppo2.json"
+        manifest = root / opts.manifest
         if manifest.exists():
             saved = _read(manifest)
             if fork_from or saved != spec | {"parent": saved["parent"]} or _read(root / "rollouts.json") != spec["run"]:
-                raise ValueError("PPO-2 configuration, source or runtime changed")
+                raise ValueError(f"{opts.launcher} configuration, source or runtime changed")
         else:
             if any(p.name != "run.lock" for p in root.iterdir()):
-                raise ValueError("new PPO-2 run needs an empty directory")
+                raise ValueError(f"new {opts.launcher} run needs an empty directory")
             parent = fork(root, fork_from, through, spec, opts) if fork_from else None
             _write(root / "rollouts.json", spec["run"])
             _write(manifest, spec | {"parent": parent})
